@@ -1740,6 +1740,16 @@ def process_one():
                 tg_msg(OWNER_CHAT, f"🔴 Бот-аналитик: MPStats-разделы не собрались, не опубликовал\n{url}")
     except PCQueueBusy:
         deferred=True
+    except Exception as _proc_err:
+        import traceback
+        traceback.print_exc()
+        _err_msg = (
+            f"🔴 Бот-аналитик упал во время разбора карточки\n"
+            f"{url}\nОшибка: {repr(_proc_err)[:300]}"
+        )
+        tg_msg(OWNER_CHAT, _err_msg)
+        if str(chat) != str(OWNER_CHAT):
+            tg_msg(chat, "⚠️ Произошёл технический сбой при анализе карточки — владелец уже уведомлён. Попробуй прислать ссылку позже.")
     finally:
         q2=sread(QUEUE_CELL); rest=[x for x in q2.split("\n") if x.strip() and not x.startswith(msgid+"|")]
         if not deferred:swrite(QUEUE_CELL,"\n".join(rest))
