@@ -19,7 +19,7 @@ GH_PAT = os.environ["GH_PAT"]
 OWNER_CHAT = "339473235"  # личка владельца @nikooolechka — сюда алерт о поломке бота
 # Вордстат (Yandex Search API) — тренд спроса по ТИПУ товара. Ключ в секрете репо.
 WORDSTAT_KEY = os.environ.get("WORDSTAT_API_KEY", "")
-WORDSTAT_FOLDER = os.environ.get("WORDSTAT_FOLDER", "b1g1fve9cptahjaa574l")
+WORDSTAT_FOLDER = os.environ.get("WORDSTAT_FOLDER", "b1glgrjri3cn9rgadbt5")
 
 # Наши собственные товары (СТМ АС-Фарм) — WB SKU из CLAUDE.md, как подстраховка на случай,
 # если МАТРИЦА (ниже) окажется недоступна. ОСНОВНОЙ источник — живая МАТРИЦА (ОП АС Фарм),
