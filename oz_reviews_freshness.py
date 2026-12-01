@@ -117,14 +117,21 @@ def main():
     else:
         print("DRY=1 — перезапуск не шлю", flush=True)
 
-    # 2) ТРЕВОГА только если застой ≥ALERT_DAYS (авто-перезапуск не помогает → ПК реально недоступен).
+    # 2) ТРЕВОГА только если застой ≥ALERT_DAYS (различаем «ПК упал» и «ПК жив, но скрипт/отзывы стоят»).
     if age is not None and age >= ALERT_DAYS:
         if st.get("alerted_for") == last:
             print("уже алертил по этой дате — пропуск", flush=True)
         else:
-            msg = (f"<b>Отзывы Ozon не собираются {age} дней (с {datetime.strptime(last,'%Y-%m-%d').strftime('%d.%m')}).</b>\n"
-                   f"Авто-перезапуск сбора на af-bot не помогает — похоже, ПК/сессия недоступны. "
-                   f"Николь, глянь af-bot (сбор отзывов).")
+            alive = afbot_alive(rsvc)
+            dt_str = datetime.strptime(last, "%Y-%m-%d").strftime("%d.%m")
+            if alive:
+                msg = (f"<b>Отзывы Ozon не пополняются {age} дн (с {dt_str}).</b>\n"
+                       f"ПК af-bot в сети (heartbeat живой), но архив не растёт — проверь "
+                       f"oz_reviews_err.log / oz_reviews_status.json на af-bot или наличие новых отзывов на Ozon.")
+            else:
+                msg = (f"<b>Отзывы Ozon не собираются {age} дней (с {dt_str}).</b>\n"
+                       f"Авто-перезапуск сбора на af-bot не помогает — ПК/сессия недоступны (нет heartbeat C4). "
+                       f"Николь, глянь af-bot (сбор отзывов).")
             print("--- АЛЕРТ ---\n" + msg, flush=True)
             if not DRY:
                 notify.send(msg)
