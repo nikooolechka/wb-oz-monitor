@@ -51,9 +51,9 @@
       "pct": 0
     },
     "CrioGel1l": {
-      "status": "high",
-      "wb_vol": 2.121,
-      "pct": 51
+      "status": "ok",
+      "wb_vol": 1.408,
+      "pct": 0
     },
     "Oral_cherry": {
       "status": "ok",
@@ -82,8 +82,8 @@
     },
     "Dental20": {
       "status": "high",
-      "wb_vol": 0.294,
-      "pct": 25
+      "wb_vol": 0.273,
+      "pct": 16
     },
     "Dental_20_zemlyanika": {
       "status": "high",
