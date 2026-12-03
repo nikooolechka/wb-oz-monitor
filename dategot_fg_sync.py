@@ -64,7 +64,9 @@ for i in range(2,len(ov)):
     if key in src: dt,note=src[key]
     elif (canon(art),"") in src: dt,note=src[(canon(art),"")]
     elif len(by_art.get(canon(art),[]))==1: dt,note=by_art[canon(art)][0]   # артикул один в «даты готовности» -> он (напр. makeup_30 без названия, 21.10)
-    else: dt,note=("","")   # несколько упаковок и упаковку не определить -> не угадываем
+    else:
+        cur_g=str(r[6] if len(r)>6 else "").strip()
+        dt,note=("", cur_g if cur_g.lower()=="новая позиция" else "")   # сохраняем разовую пометку новинки, пока артикул не заведён в «даты готовности»
     upd.append({"range":f"{OSTTAB}!F{i+1}","values":[[dt]]})
     upd.append({"range":f"{OSTTAB}!G{i+1}","values":[[note]]})
 if not DRY:
