@@ -13,9 +13,11 @@
       * вкладка «потребность ЗЯ»: подстраховка потребности ЗЯ
 
 Логика (одним сообщением в канал «АС Фарм изменения»):
-  - Если остаток < минимума и потребность НЕ довыполнена (potr > 0 и prod < potr)
-      -> «запросить у @PashaTechnique01 дату готовности»
-  - Если остаток < минимума и потребность выполнена вся (potr == 0 или prod >= potr)
+  - remaining = max(0, potr - prod) — сколько штук ещё ждём от производства по текущей потребности.
+  - projected = stock + remaining — прогнозный остаток после доделки текущей потребности.
+  - Если остаток < минимума и projected >= минимума
+      -> «запросить у @PashaTechnique01 дату готовности» (текущей потребности хватит, чтобы закрыть минимум)
+  - Если остаток < минимума и projected < минимума (даже с доделкой не хватит, либо потребность уже закрыта)
       -> «передать доп потребность на производство»
   - Соблюдает правило тихих часов МСК (будни 09:00–19:59 со звуком, ночи/выходные без звука).
   - Дедуп: максимум 1 отправка в день (по дате МСК), пишется только после подтверждённой квитанции Telegram.
@@ -89,9 +91,13 @@ def num(x) -> int:
         return 0
     if isinstance(x, (int, float)):
         return int(round(x))
-    s = str(x).strip().split(",")[0].split(".")[0]
-    d = re.sub(r"[^\d]", "", s)
-    return int(d) if d else 0
+    s = str(x).strip()
+    neg = s.startswith("-")
+    head = s.split(",")[0].split(".")[0]
+    d = re.sub(r"[^\d]", "", head)
+    if not d:
+        return 0
+    return -int(d) if neg else int(d)
 
 
 def fmt_int(n: int) -> str:
@@ -239,15 +245,24 @@ def evaluate(
             if cur < min_ip:
                 prod = ip_prod.get(c, 0)
                 potr = ip_potr.get(c, 0)
-                unfulfilled = potr > 0 and prod < potr
+                remaining = max(0, potr - prod)
+                projected = cur + remaining
+                if remaining > 0 and projected >= min_ip:
+                    action = "ask_pasha"
+                elif remaining > 0:
+                    action = "extra_demand_with_pending"
+                else:
+                    action = "extra_demand"
                 ip_alerts.append({
                     "sku": art,
                     "stock": cur,
                     "min": min_ip,
                     "prod": prod,
                     "potr": potr,
+                    "remaining": remaining,
+                    "projected": projected,
                     "is_new": is_new,
-                    "action": "ask_pasha" if unfulfilled else "extra_demand",
+                    "action": action,
                 })
 
         min_zya = num(r[i_min_zya] if len(r) > i_min_zya else 0)
@@ -256,15 +271,24 @@ def evaluate(
             if cur_z < min_zya:
                 prod_z = zya_prod.get(c, 0)
                 potr_z = zya_potr.get(c, 0)
-                unfulfilled_z = potr_z > 0 and prod_z < potr_z
+                remaining_z = max(0, potr_z - prod_z)
+                projected_z = cur_z + remaining_z
+                if remaining_z > 0 and projected_z >= min_zya:
+                    action_z = "ask_pasha"
+                elif remaining_z > 0:
+                    action_z = "extra_demand_with_pending"
+                else:
+                    action_z = "extra_demand"
                 zya_alerts.append({
                     "sku": art,
                     "stock": cur_z,
                     "min": min_zya,
                     "prod": prod_z,
                     "potr": potr_z,
+                    "remaining": remaining_z,
+                    "projected": projected_z,
                     "is_new": is_new,
-                    "action": "ask_pasha" if unfulfilled_z else "extra_demand",
+                    "action": action_z,
                 })
 
     ip_alerts.sort(key=lambda x: (x["stock"] / x["min"], x["sku"].lower()))
@@ -287,8 +311,17 @@ def format_message(ev: dict) -> str:
     def render_line(item: dict) -> str:
         sku = html.escape(item["sku"])
         tag = " (новинка)" if item.get("is_new") else ""
+        pct_str = f"{round(item['prod'] * 100 / item['potr'])}%" if item["potr"] > 0 else "0%"
         if item["action"] == "ask_pasha":
-            tail = f"выполнено {fmt_int(item['prod'])}/{fmt_int(item['potr'])} — запросить у @PashaTechnique01 дату готовности"
+            tail = (
+                f"ждём ещё {fmt_int(item['remaining'])} (вып. {pct_str}: {fmt_int(item['prod'])}/{fmt_int(item['potr'])}) "
+                f"— запросить у @PashaTechnique01 дату готовности"
+            )
+        elif item["action"] == "extra_demand_with_pending":
+            tail = (
+                f"ждём ещё {fmt_int(item['remaining'])} (вып. {pct_str}), но с ними будет {fmt_int(item['projected'])} &lt; {fmt_int(item['min'])} "
+                f"— передать доп потребность на производство"
+            )
         elif item["potr"] > 0:
             tail = f"потребность выполнена ({fmt_int(item['prod'])}/{fmt_int(item['potr'])}) — передать доп потребность на производство"
         else:
@@ -337,12 +370,12 @@ def run() -> dict:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     tok = get_token(cfg["GSHEETS_SA_JSON"])
 
-    min_rows = gget(tok, DG, f"{MIN_TAB}!A1:G50")
-    dg_rows = gget(tok, DG, f"{DG_TAB}!A1:I50")
-    ost_rows = gget(tok, SID, f"{OST_TAB}!A1:K60")
-    ps_rows = gget(tok, SID, "произв_стейт!A1:D300")
-    zya_rows = gget(tok, SID, f"{ZYA_TAB}!A1:K30")
-    zya_potr_rows = gget(tok, SID, f"{ZYA_POTR_TAB}!A1:D30")
+    min_rows = gget(tok, DG, f"{MIN_TAB}!A1:G150")
+    dg_rows = gget(tok, DG, f"{DG_TAB}!A1:I150")
+    ost_rows = gget(tok, SID, f"{OST_TAB}!A1:K150")
+    ps_rows = gget(tok, SID, "произв_стейт!A1:D500")
+    zya_rows = gget(tok, SID, f"{ZYA_TAB}!A1:K100")
+    zya_potr_rows = gget(tok, SID, f"{ZYA_POTR_TAB}!A1:D100")
 
     ev = evaluate(min_rows, dg_rows, ost_rows, ps_rows, zya_rows, zya_potr_rows)
     text = format_message(ev)
