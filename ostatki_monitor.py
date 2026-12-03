@@ -55,7 +55,7 @@ def article(name):
         size="100" if "100шт" in n else ("40" if "40шт" in n else ("20" if "20шт" in n else "?"))
         if "земляник" in n: return {"100":"Dental_100_zemlyanika","40":"Dental_40_zemlyanika","20":"Dental_20_zemlyanika"}.get(size,"")
         if "банан" in n: return "Dental_100_banan"
-        if "без вкуса" in n: return "Dental_40_natural"
+        if "без вкуса" in n: return "Dental_100_natural" if size=="100" else ("Dental_40_natural" if size=="40" else "")
         return {"100":"Dental_100","40":"Dental_40","20":"Dental20"}.get(size,"")
     return ""
 

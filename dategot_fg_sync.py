@@ -70,4 +70,14 @@ for i in range(2,len(ov)):
 if not DRY:
     gapi("POST",f"https://sheets.googleapis.com/v4/spreadsheets/{OST}/values:batchUpdate",{"valueInputOption":"USER_ENTERED","data":upd})
 print(f"{'[DRY] ' if DRY else ''}F/G обновлено строк: {(len(upd)-2)//2}")
+if not DRY:
+    actual=gv(OST,f"{OSTTAB}!A1:H80")
+    for u in upd:
+        row=int(re.search(r"(\d+)$",u["range"]).group(1))-1; col=5 if "!F" in u["range"] else 6
+        got=actual[row][col] if row<len(actual) and col<len(actual[row]) else ""
+        if str(got)!=str(u["values"][0][0]): raise RuntimeError("F/G readback mismatch: "+u["range"])
+from potr_dop_sync import sync_dop_and_scales
+print("Доп. потребность и шкалы:", json.dumps(sync_dop_and_scales(gapi, dry=DRY), ensure_ascii=False))
+from dategot_scale import mirror
+print("Шкала ИП в датах готовности:", json.dumps(mirror(gapi, dry=DRY), ensure_ascii=False))
 print("GOTOVO")
