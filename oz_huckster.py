@@ -198,6 +198,110 @@ def morning_summary(night, cur):
         return head + "<blockquote expandable>" + "\n".join(lines) + "</blockquote>"
     return head + "\n" + "\n".join(lines)
 
+MAX_PENDING_CHECKS = 3  # защита от вечных качелей: 2-шаговый перелёт Хакстера (выше -> ниже -> ок) не шумит, но 3 проверки подряд вне вилки всё равно алертим
+
+
+def _confirm_breach(name, stt, c, lo, hi, day_status, pending, ts):
+    """Подтверждение выхода за вилку на 2-й проверке, если цена не менялась.
+    Huckster замечает сдвиг и обычно сам правит цену со 2-го раза — разовые скачки
+    и 2-шаговые перелёты (выше -> ниже -> норма) не шлют лишние алерты."""
+    old = day_status.get(name, "ok")
+    if stt == "ok":
+        day_status[name] = "ok"
+        if name in pending:
+            prev = pending.pop(name)
+            return False, f"[RECOVERED-PENDING] {name}: {prev.get('price')} -> {c} (в вилке {lo}-{hi}), алерт отменён"
+        return False, None
+
+    if stt == old:
+        pending.pop(name, None)
+        return False, None
+
+    prev = pending.get(name)
+    if not prev:
+        pending[name] = {"status": stt, "price": c, "checks": 1, "first_seen": ts}
+        return False, f"[PENDING] {name}: {c} вне {lo}-{hi} ({stt}), 1-я проверка — ждём подтверждения"
+
+    checks = int(prev.get("checks", 1)) + 1
+    unchanged = (prev.get("price") == c)
+    if unchanged or checks >= MAX_PENDING_CHECKS:
+        day_status[name] = stt
+        pending.pop(name, None)
+        why = "цена не менялась на 2-й проверке" if unchanged else f"вне вилки {checks} проверки подряд"
+        return True, f"[CONFIRMED] {name}: {c} вне {lo}-{hi} ({stt}) — {why}"
+
+    # Цена поменялась (Huckster корректирует / перелетел) — даём ещё один цикл на выравнивание
+    pending[name] = {
+        "status": stt,
+        "price": c,
+        "checks": checks,
+        "first_seen": prev.get("first_seen", ts),
+    }
+    return False, f"[PENDING-SHIFT] {name}: цена изменилась {prev.get('price')} -> {c} ({stt}, проверка {checks}/{MAX_PENDING_CHECKS}) — ждём Хакстер"
+
+
+def evaluate_alerts(cur, st, now_msk):
+    """Чистая логика перехода состояния алертов Ozon по вилкам (удобно для unit-тестов)."""
+    day_status = dict(st.get("day_status", {}))
+    night = {k: dict(v) for k, v in st.get("night", {}).items()}
+    pending = {k: dict(v) for k, v in st.get("pending", {}).items()}
+    summary_date = st.get("summary_date", "")
+
+    h = now_msk.hour
+    today = now_msk.strftime("%Y-%m-%d")
+    ts = now_msk.strftime("%Y-%m-%d %H:%M")
+    is_night = (h >= 20 or h < 8)
+    messages = []
+    logs = []
+
+    if is_night:
+        # ночь: копим только подтверждённые события (цена не менялась на 2-й проверке), в канал НЕ шлём
+        for name, (stt, c, lo, hi) in cur.items():
+            confirmed, log = _confirm_breach(name, stt, c, lo, hi, day_status, pending, ts)
+            if log:
+                logs.append(log)
+            if confirmed or (stt != "ok" and name in night and day_status.get(name) == stt):
+                rec = night.get(name)
+                worst = c if not rec else (min(rec["worst"], c) if stt == "below" else max(rec["worst"], c))
+                night[name] = {"dir": stt, "worst": worst, "lo": lo, "hi": hi}
+    else:
+        # день 8–19
+        newly = []
+        for name, (stt, c, lo, hi) in cur.items():
+            confirmed, log = _confirm_breach(name, stt, c, lo, hi, day_status, pending, ts)
+            if log:
+                logs.append(log)
+            if confirmed:
+                newly.append((name, c, lo, hi, stt))
+
+        if night and summary_date != today:
+            # утренняя сводка за ночь — ОДИН раз в день, на первом дневном прогоне
+            for (name, c, lo, hi, stt) in newly:
+                rec = night.get(name)
+                worst = c if not rec else (min(rec["worst"], c) if stt == "below" else max(rec["worst"], c))
+                night[name] = {"dir": stt, "worst": worst, "lo": lo, "hi": hi}
+            messages.append(morning_summary(night, cur))
+            logs.append(f"[SUMMARY] ночных товаров: {len(night)}")
+            summary_date = today
+            night = {}
+        else:
+            if len(newly) > 2:
+                messages.append(combined_text(newly))
+                logs.append(f"[ALERT-COMBINED] {len(newly)} товаров вне вилки")
+            else:
+                for (name, c, lo, hi, stt) in newly:
+                    messages.append(alert_text(name, c, lo, hi))
+                    logs.append(f"[ALERT] {name}: {c} вне {lo}-{hi} ({stt})")
+
+    new_st = {
+        "day_status": day_status,
+        "night": night,
+        "summary_date": summary_date,
+        "pending": pending,
+    }
+    return new_st, messages, logs
+
+
 def check_alerts(cards):
     ensure_tab(STATE_TAB)
     try:
@@ -205,51 +309,18 @@ def check_alerts(cards):
         st = json.loads(v[0][0]) if v and v[0] and v[0][0] else {}
     except Exception:
         st = {}
-    day_status = st.get("day_status", {})
-    night = st.get("night", {})
-    h = msk().hour
-    today = msk().strftime("%Y-%m-%d")
-    summary_date = st.get("summary_date", "")
-    cur = _cur_status()(cards)
+    now_msk = msk()
+    h = now_msk.hour
     is_night = (h >= 20 or h < 8)
-    sent = 0
-    if is_night:
-        # ночь: копим события, в канал НЕ шлём
-        for name, (stt, c, lo, hi) in cur.items():
-            if stt != "ok":
-                rec = night.get(name)
-                worst = c if not rec else (min(rec["worst"], c) if stt == "below" else max(rec["worst"], c))
-                night[name] = {"dir": stt, "worst": worst, "lo": lo, "hi": hi}
-        day_status = {n: s[0] for n, s in cur.items()}        # тихая синхронизация
-    else:
-        # день 8–19
-        if night and summary_date != today:
-            # утренняя сводка за ночь — ОДИН раз в день, на первом дневном прогоне
-            # (устойчиво к пропуску планировщиком ровно 8:00)
-            notify(morning_summary(night, cur)); sent = 1
-            print(f"[SUMMARY] ночных товаров: {len(night)}", flush=True)
-            summary_date = today
-            night = {}
-            day_status = {n: s[0] for n, s in cur.items()}    # без индивидуальных алертов на сводочном прогоне
-        else:
-            # собираем НОВЫЕ выходы за вилку (один раз на событие)
-            newly = []
-            for name, (stt, c, lo, hi) in cur.items():
-                old = day_status.get(name, "ok")
-                if stt != old and stt != "ok":
-                    newly.append((name, c, lo, hi, stt))
-                day_status[name] = stt
-            if len(newly) > 2:
-                # больше двух за раз -> одно свёрнутое сообщение (как дайджест)
-                notify(combined_text(newly)); sent = 1
-                print(f"[ALERT-COMBINED] {len(newly)} товаров вне вилки", flush=True)
-            else:
-                for (name, c, lo, hi, stt) in newly:
-                    notify(alert_text(name, c, lo, hi)); sent += 1
-                    print(f"[ALERT] {name}: {c} вне {lo}-{hi} ({stt})", flush=True)
+    cur = _cur_status()(cards)
+    new_st, messages, logs = evaluate_alerts(cur, st, now_msk)
+    for line in logs:
+        print(line, flush=True)
+    for msg in messages:
+        notify(msg)
     gapi("PUT", f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET}/values/{urllib.parse.quote(STATE_TAB+'!A1')}?valueInputOption=RAW",
-         {"values": [[json.dumps({"day_status": day_status, "night": night, "summary_date": summary_date}, ensure_ascii=False)]]})
-    print(f"[OK] отправлено сообщений: {sent} (час {h} МСК, {'ночь' if is_night else 'день'})")
+         {"values": [[json.dumps(new_st, ensure_ascii=False)]]})
+    print(f"[OK] отправлено сообщений: {len(messages)} (час {h} МСК, {'ночь' if is_night else 'день'}, ожидают 2-й проверки: {len(new_st['pending'])})")
 
 def record(cards, tab):
     """Снимок цен во вкладку tab + катим историю 2 недели (старые строки сверху удаляем)."""
