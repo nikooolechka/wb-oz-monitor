@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Сторож неснижаемого остатка ИП и ЗЯ (n8n, ежедневно в 17:30 МСК).
+"""Сторож неснижаемого остатка ИП и ЗЯ (n8n, ежедневно в 17:30 МСК, режим 1 раз/неделю на артикул).
 
 Источники (только чтение):
   - Таблица «неснижаемый остаток производство АС Фарм» (1pRT8ALdpE3JhJbstbigX2V48DyUMXX1awiBBnFOjChY):
       * вкладка «неснижаемый остаток от 26 авг»: мин. остатки по ИП (кол. B) и ЗЯ/ООО (кол. C)
-      * вкладка «даты готовности»: текущая потребность ИП (кол. E)
+      * вкладка «даты готовности»: текущая потребность ИП (кол. E) и дата поступления
   - Таблица «АС ФАРМ клод код» (1Gz0zU-fT34Tr3LG-WSMZFVy5sgAFgjyC880_79S3Wms):
-      * вкладка «остатки»: текущее Свободно ИП (кол. C, сумма по упаковкам) и произведено (кол. H)
+      * вкладка «остатки»: текущее Свободно ИП (кол. C, сумма по упаковкам), дата (кол. F) и произведено (кол. H)
       * вкладка «произв_стейт»: подстраховка произведено ИП
-      * вкладка «остатки ЗЯ»: текущее Свободно ЗЯ (кол. C), поступило (кол. H), потребность (кол. I)
+      * вкладка «остатки ЗЯ»: текущее Свободно ЗЯ (кол. C), дата (кол. F), поступило (кол. H), потребность (кол. I)
       * вкладка «потребность ЗЯ»: подстраховка потребности ЗЯ
 
 Логика (одним сообщением в канал «АС Фарм изменения»):
@@ -19,11 +19,21 @@
       -> «запросить у @PashaTechnique01 дату готовности» (текущей потребности хватит, чтобы закрыть минимум)
   - Если остаток < минимума и projected < минимума (даже с доделкой не хватит, либо потребность уже закрыта)
       -> «передать доп потребность на производство»
+  - Периодичность на каждый артикул (правило владелицы 04.12.2026):
+      * Новый провал ниже минимума -> алерт сразу в ближайший вечерний прогон (17:30 МСК).
+      * Следующие 6 дней (< 7 дн.) -> по этому артикулу молчим (1 раза в неделю достаточно).
+      * Через 7 дней пересмотр:
+          - остаток вернулся >= минимума -> снимаем с контроля, молчим;
+          - за неделю есть движение (вырос остаток, выросло «произведено», добавлена/увеличена потребность,
+            появилась/обновилась дата готовности или статус улучшился до ожидания производства) -> молчим,
+            сдвигаем окно пересмотра ещё на 7 дней;
+          - за неделю ничего не сдвинулось (те же цифры или остаток упал ещё ниже без реакции производства)
+            -> повторный алерт с пометкой «без изменений за неделю».
   - Соблюдает правило тихих часов МСК (будни 09:00–19:59 со звуком, ночи/выходные без звука).
-  - Дедуп: максимум 1 отправка в день (по дате МСК), пишется только после подтверждённой квитанции Telegram.
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import fcntl
 import html
@@ -38,9 +48,9 @@ import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-ROOT = Path("/root/asfarm_jobs")
+ROOT = Path(os.environ.get("MIN_STOCK_ROOT") or "/root/asfarm_jobs")
 LOCK_PATH = ROOT / "min-stock-watchdog.lock"
-STATE_PATH = ROOT / "min-stock-watchdog-state.json"
+STATE_PATH = Path(os.environ.get("MIN_STOCK_STATE") or (ROOT / "min-stock-watchdog-state.json"))
 LAST_JSON = ROOT / "min-stock-watchdog-last.json"
 LAST_LOG = ROOT / "min-stock-watchdog-last.log"
 
@@ -57,6 +67,7 @@ ZYA_TAB = "остатки ЗЯ"
 ZYA_POTR_TAB = "потребность ЗЯ"
 
 ALIAS = {"orallubrikant": "spraydlyapolostyrta"}
+COOLDOWN_DAYS = 7
 
 _LOG_LINES: list[str] = []
 
@@ -67,9 +78,13 @@ def log(msg: str) -> None:
 
 
 def atomic_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.chmod(0o600)
+    try:
+        tmp.chmod(0o600)
+    except Exception:
+        pass
     tmp.replace(path)
 
 
@@ -109,6 +124,15 @@ def extract_stamp(title: str) -> str:
     if not m:
         return ""
     return f"{m.group(1)} {m.group(2)}".strip() if m.group(2) else m.group(1)
+
+
+def clean_ready_date(val) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if not s or s.lower() in ("none", "nan", "-"):
+        return ""
+    return re.sub(r"\s+", " ", s)[:40]
 
 
 def get_token(sa_raw) -> str:
@@ -157,11 +181,12 @@ def evaluate(
     if i_min_zya is None:
         i_min_zya = 2
 
-    # --- ИП: остатки (сумма по упаковкам) + произведено + потребность ---
+    # --- ИП: остатки (сумма по упаковкам) + произведено + потребность + дата готовности ---
     ip_stamp = extract_stamp(str(ost_rows[0][0]) if (ost_rows and ost_rows[0]) else "")
     ip_stock: dict[str, int] = {}
     ip_prod: dict[str, int] = {}
     ip_potr: dict[str, int] = {}
+    ip_ready: dict[str, str] = {}
 
     for r in ost_rows[2:]:
         art = str(r[1] if len(r) > 1 else "").strip()
@@ -169,6 +194,9 @@ def evaluate(
             continue
         c = canon(art)
         ip_stock[c] = ip_stock.get(c, 0) + num(r[2] if len(r) > 2 else 0)
+        rd = clean_ready_date(r[5] if len(r) > 5 else "")
+        if rd and c not in ip_ready:
+            ip_ready[c] = rd
         h = num(r[7] if len(r) > 7 else 0)
         if h > 0 or c not in ip_prod:
             ip_prod[c] = max(ip_prod.get(c, 0), h)
@@ -186,11 +214,12 @@ def evaluate(
         if v > ip_prod.get(k, 0):
             ip_prod[k] = v
 
-    # Главный источник потребности ИП — вкладка «даты готовности»
+    # Главный источник потребности и даты готовности ИП — вкладка «даты готовности»
     if dg_rows:
         dgh = [str(x or "").strip().lower() for x in dg_rows[0]]
         dg_ia = find_col(dgh, "артикул")
         dg_ip = find_col(dgh, "потребность")
+        dg_id = find_col(dgh, "дата", "поступ")
         if dg_ia is not None and dg_ip is not None:
             seen_dg: set[str] = set()
             for r in dg_rows[1:]:
@@ -198,17 +227,22 @@ def evaluate(
                 if not art or art.lower() == "тотал":
                     continue
                 c = canon(art)
+                if dg_id is not None and len(r) > dg_id:
+                    rd = clean_ready_date(r[dg_id])
+                    if rd:
+                        ip_ready[c] = rd
                 if c in seen_dg:
                     continue
                 seen_dg.add(c)
                 if len(r) > dg_ip and str(r[dg_ip]).strip() != "":
                     ip_potr[c] = num(r[dg_ip])
 
-    # --- ЗЯ: остатки ЗЯ + поступило + потребность ЗЯ ---
+    # --- ЗЯ: остатки ЗЯ + поступило + потребность ЗЯ + дата ---
     zya_stamp = extract_stamp(str(zya_rows[0][0]) if (zya_rows and zya_rows[0]) else "")
     zya_stock: dict[str, int] = {}
     zya_prod: dict[str, int] = {}
     zya_potr: dict[str, int] = {}
+    zya_ready: dict[str, str] = {}
 
     for r in zya_rows[2:]:
         art = str(r[1] if len(r) > 1 else "").strip()
@@ -216,6 +250,9 @@ def evaluate(
             continue
         c = canon(art)
         zya_stock[c] = zya_stock.get(c, 0) + num(r[2] if len(r) > 2 else 0)
+        rd = clean_ready_date(r[5] if len(r) > 5 else "")
+        if rd and c not in zya_ready:
+            zya_ready[c] = rd
         zya_prod[c] = max(zya_prod.get(c, 0), num(r[7] if len(r) > 7 else 0))
         if len(r) > 8 and str(r[8]).strip() != "":
             zya_potr[c] = num(r[8])
@@ -261,6 +298,7 @@ def evaluate(
                     "potr": potr,
                     "remaining": remaining,
                     "projected": projected,
+                    "ready_date": ip_ready.get(c, ""),
                     "is_new": is_new,
                     "action": action,
                 })
@@ -287,6 +325,7 @@ def evaluate(
                     "potr": potr_z,
                     "remaining": remaining_z,
                     "projected": projected_z,
+                    "ready_date": zya_ready.get(c, ""),
                     "is_new": is_new,
                     "action": action_z,
                 })
@@ -302,6 +341,120 @@ def evaluate(
     }
 
 
+def _item_snapshot(item: dict) -> dict:
+    return {
+        "stock": int(item["stock"]),
+        "min": int(item["min"]),
+        "prod": int(item["prod"]),
+        "potr": int(item["potr"]),
+        "action": str(item["action"]),
+        "ready_date": str(item.get("ready_date") or ""),
+    }
+
+
+def _has_progressed(prev: dict, cur: dict) -> bool:
+    """True, если за неделю есть реальное движение по позиции (не стоит на месте и не падает без действий)."""
+    if cur["stock"] > prev.get("stock", 0):
+        return True
+    if cur["potr"] > prev.get("potr", 0):
+        return True
+    if cur["prod"] > prev.get("prod", 0):
+        return True
+    if cur["ready_date"] and cur["ready_date"] != str(prev.get("ready_date") or ""):
+        return True
+    if prev.get("action") in ("extra_demand", "extra_demand_with_pending") and cur["action"] == "ask_pasha":
+        return True
+    return False
+
+
+def apply_weekly_filter(
+    ev: dict,
+    state: dict,
+    today: datetime.date,
+    cooldown_days: int = COOLDOWN_DAYS,
+    force_all: bool = False,
+) -> tuple[dict, dict, dict]:
+    """Применяет правило 1 раз/неделю на артикул + пересмотр через 7 дней.
+
+    Возвращает (filtered_ev, updated_items, stats).
+    """
+    today_iso = today.isoformat()
+    prev_items: dict[str, dict] = copy.deepcopy(state.get("items") or {})
+    updated_items: dict[str, dict] = {}
+    due_ip: list[dict] = []
+    due_zya: list[dict] = []
+    stats = {"new": 0, "weekly_unchanged": 0, "cooldown_skip": 0, "changed_silence": 0, "recovered": 0}
+
+    current_keys: set[str] = set()
+    for contour, alerts, due_list in (
+        ("ip", ev["ip_alerts"], due_ip),
+        ("zya", ev["zya_alerts"], due_zya),
+    ):
+        for raw_item in alerts:
+            item = dict(raw_item)
+            key = f"{contour}:{canon(item['sku'])}"
+            current_keys.add(key)
+            cur_snap = _item_snapshot(item)
+            rec = prev_items.get(key)
+
+            if force_all or rec is None:
+                item["alert_reason"] = "new"
+                due_list.append(item)
+                stats["new"] += 1
+                updated_items[key] = {
+                    "sku": item["sku"],
+                    "contour": contour,
+                    "first_alerted_at": (rec or {}).get("first_alerted_at") or today_iso,
+                    "last_alerted_at": today_iso,
+                    "last_reviewed_at": today_iso,
+                    "snapshot": cur_snap,
+                }
+                continue
+
+            rev_str = rec.get("last_reviewed_at") or rec.get("last_alerted_at") or today_iso
+            try:
+                last_rev = datetime.date.fromisoformat(rev_str[:10])
+            except ValueError:
+                last_rev = today
+            elapsed = (today - last_rev).days
+
+            if elapsed < cooldown_days:
+                # Внутри 7-дневного окна — молчим и сохраняем исходный снимок до пересмотра
+                stats["cooldown_skip"] += 1
+                updated_items[key] = rec
+                continue
+
+            # Прошло >= 7 дней — пересматриваем
+            prev_snap = rec.get("snapshot") or {}
+            if _has_progressed(prev_snap, cur_snap):
+                # Есть реальные изменения за неделю — молчим и двигаем окно пересмотра ещё на 7 дней
+                stats["changed_silence"] += 1
+                new_rec = dict(rec)
+                new_rec["last_reviewed_at"] = today_iso
+                new_rec["snapshot"] = cur_snap
+                updated_items[key] = new_rec
+            else:
+                # Ничего не поменялось (или остаток упал ещё ниже без реакции) — повторный алерт
+                item["alert_reason"] = "weekly_unchanged"
+                due_list.append(item)
+                stats["weekly_unchanged"] += 1
+                new_rec = dict(rec)
+                new_rec["last_alerted_at"] = today_iso
+                new_rec["last_reviewed_at"] = today_iso
+                new_rec["snapshot"] = cur_snap
+                updated_items[key] = new_rec
+
+    stats["recovered"] = len(set(prev_items.keys()) - current_keys)
+
+    filtered_ev = {
+        "ip_stamp": ev["ip_stamp"],
+        "zya_stamp": ev["zya_stamp"],
+        "ip_alerts": due_ip,
+        "zya_alerts": due_zya,
+    }
+    return filtered_ev, updated_items, stats
+
+
 def format_message(ev: dict) -> str:
     ip_alerts = ev["ip_alerts"]
     zya_alerts = ev["zya_alerts"]
@@ -310,7 +463,12 @@ def format_message(ev: dict) -> str:
 
     def render_line(item: dict) -> str:
         sku = html.escape(item["sku"])
-        tag = " (новинка)" if item.get("is_new") else ""
+        tags = []
+        if item.get("is_new"):
+            tags.append("новинка")
+        if item.get("alert_reason") == "weekly_unchanged":
+            tags.append("без изменений за неделю")
+        tag = f" ({', '.join(tags)})" if tags else ""
         pct_str = f"{round(item['prod'] * 100 / item['potr'])}%" if item["potr"] > 0 else "0%"
         if item["action"] == "ask_pasha":
             tail = (
@@ -364,8 +522,10 @@ def send_telegram(tg_tok: str, chat_id: str, text: str, silent: bool) -> dict:
 def run() -> dict:
     dry = os.environ.get("DRY") == "1"
     force = os.environ.get("FORCE_SEND") == "1"
+    seed_weekly = os.environ.get("SEED_WEEKLY") == "1"
     now_msk = datetime.datetime.now(MSK)
-    today_iso = now_msk.date().isoformat()
+    today = now_msk.date()
+    today_iso = today.isoformat()
 
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     tok = get_token(cfg["GSHEETS_SA_JSON"])
@@ -378,29 +538,61 @@ def run() -> dict:
     zya_potr_rows = gget(tok, SID, f"{ZYA_POTR_TAB}!A1:D100")
 
     ev = evaluate(min_rows, dg_rows, ost_rows, ps_rows, zya_rows, zya_potr_rows)
-    text = format_message(ev)
-    log(f"checked: ip_low={len(ev['ip_alerts'])}, zya_low={len(ev['zya_alerts'])}, ip_stamp={ev['ip_stamp']}, zya_stamp={ev['zya_stamp']}")
+    state = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
 
-    if not text:
+    if seed_weekly:
+        seed_date = (os.environ.get("SEED_DATE") or state.get("last_sent_date") or today_iso)[:10]
+        seeded_items: dict[str, dict] = {}
+        for contour, alerts in (("ip", ev["ip_alerts"]), ("zya", ev["zya_alerts"])):
+            for item in alerts:
+                key = f"{contour}:{canon(item['sku'])}"
+                seeded_items[key] = {
+                    "sku": item["sku"],
+                    "contour": contour,
+                    "first_alerted_at": seed_date,
+                    "last_alerted_at": seed_date,
+                    "last_reviewed_at": seed_date,
+                    "snapshot": _item_snapshot(item),
+                }
+        new_state = dict(state)
+        new_state["items"] = seeded_items
+        new_state["weekly_seeded_at"] = now_msk.isoformat()
+        if not dry:
+            atomic_json(STATE_PATH, new_state)
         return {
             "ok": True,
-            "action": "all_ok",
-            "dry": dry,
-            "ip_low": 0,
-            "zya_low": 0,
+            "action": "weekly_seeded",
+            "seed_date": seed_date,
+            "seeded_count": len(seeded_items),
+            "ip_low": len(ev["ip_alerts"]),
+            "zya_low": len(ev["zya_alerts"]),
             "checked_at": now_msk.isoformat(),
         }
 
-    state = json.loads(STATE_PATH.read_text(encoding="utf-8")) if STATE_PATH.exists() else {}
-    if not dry and not force and state.get("last_sent_date") == today_iso:
-        log(f"already sent today ({today_iso}) — dedup skip")
+    filtered_ev, updated_items, stats = apply_weekly_filter(ev, state, today, COOLDOWN_DAYS, force_all=force)
+    text = format_message(filtered_ev)
+    log(
+        f"checked: total_low={len(ev['ip_alerts']) + len(ev['zya_alerts'])}, "
+        f"due={len(filtered_ev['ip_alerts']) + len(filtered_ev['zya_alerts'])}, "
+        f"stats={stats}, ip_stamp={ev['ip_stamp']}, zya_stamp={ev['zya_stamp']}"
+    )
+
+    if not text:
+        if not dry and updated_items != (state.get("items") or {}):
+            new_state = dict(state)
+            new_state["items"] = updated_items
+            new_state["updated_at"] = now_msk.isoformat()
+            atomic_json(STATE_PATH, new_state)
+        action_name = "all_ok" if (len(ev["ip_alerts"]) + len(ev["zya_alerts"]) == 0) else "weekly_quiet"
         return {
             "ok": True,
-            "action": "already_sent_today",
-            "dry": False,
+            "action": action_name,
+            "dry": dry,
             "ip_low": len(ev["ip_alerts"]),
             "zya_low": len(ev["zya_alerts"]),
-            "last_sent_date": today_iso,
+            "due_ip": 0,
+            "due_zya": 0,
+            "stats": stats,
             "checked_at": now_msk.isoformat(),
         }
 
@@ -412,6 +604,9 @@ def run() -> dict:
             "dry": True,
             "ip_low": len(ev["ip_alerts"]),
             "zya_low": len(ev["zya_alerts"]),
+            "due_ip": len(filtered_ev["ip_alerts"]),
+            "due_zya": len(filtered_ev["zya_alerts"]),
+            "stats": stats,
             "ip_stamp": ev["ip_stamp"],
             "zya_stamp": ev["zya_stamp"],
             "preview": text,
@@ -430,13 +625,18 @@ def run() -> dict:
     receipt = send_telegram(tg_tok, chat_id, text, silent)
     log(f"sent Telegram message_id={receipt['message_id']} chat={chat_id} silent={silent}")
 
-    atomic_json(STATE_PATH, {
+    new_state = dict(state)
+    new_state.update({
         "last_sent_date": today_iso,
         "last_message_id": receipt["message_id"],
         "ip_low": len(ev["ip_alerts"]),
         "zya_low": len(ev["zya_alerts"]),
+        "due_ip": len(filtered_ev["ip_alerts"]),
+        "due_zya": len(filtered_ev["zya_alerts"]),
         "sent_at": now_msk.isoformat(),
+        "items": updated_items,
     })
+    atomic_json(STATE_PATH, new_state)
 
     return {
         "ok": True,
@@ -444,6 +644,9 @@ def run() -> dict:
         "dry": False,
         "ip_low": len(ev["ip_alerts"]),
         "zya_low": len(ev["zya_alerts"]),
+        "due_ip": len(filtered_ev["ip_alerts"]),
+        "due_zya": len(filtered_ev["zya_alerts"]),
+        "stats": stats,
         "ip_stamp": ev["ip_stamp"],
         "zya_stamp": ev["zya_stamp"],
         "telegram": receipt,
@@ -452,6 +655,7 @@ def run() -> dict:
 
 
 def main() -> int:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(LOCK_PATH, "a") as lf:
         try:
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -43,7 +43,7 @@ CTX = ssl._create_unverified_context()
 ROOT = Path(os.environ.get("OZ_RETURNS_ROOT") or "/root/asfarm_jobs")
 LOCK_PATH = ROOT / "oz-returns-monitor.lock"
 STATE_PATH = Path(os.environ.get("OZ_RETURNS_STATE") or (ROOT / "oz-returns-state.json"))
-AFBOT_SNAP_PATH = Path(os.environ.get("OZ_RETURNS_AFBOT_SNAP") or "/root/ozpos_site/oz_returns_latest.json")
+AFBOT_SNAP_PATH = Path(os.environ.get("OZ_RETURNS_AFBOT_SNAP") or (ROOT / "oz_returns_latest.json"))
 LAST_JSON = ROOT / "oz-returns-monitor-last.json"
 LAST_LOG = ROOT / "oz-returns-monitor-last.log"
 
@@ -116,6 +116,12 @@ STATE_RU = {
     "Shipping": "В пути",
     "Utilizing": "Утилизируется",
     "Utilized": "Утилизировано",
+}
+
+SHIPMENT_RU = {
+    "DeliveryPoint": "Из ПВЗ",
+    "OzonDelivery": "Курьером Ozon",
+    "SelfPickup": "Самовывоз",
 }
 
 REASON_RU = {
@@ -327,11 +333,13 @@ def normalize_and_merge(
             k = f"draft:{rid}"
             wh = (d.get("warehouse") or {}).get("name") or d.get("warehouseName") or ""
             st_raw = str(d.get("state") or "")
+            sh_raw = str(d.get("shipmentType") or "")
             tabs["drafts"][k] = {
                 "key": k,
                 "id": rid,
                 "date": str(d.get("createdAt") or d.get("documentDate") or "")[:10],
                 "status": STATE_RU.get(st_raw, st_raw or "Черновик"),
+                "shipment": SHIPMENT_RU.get(sh_raw, sh_raw),
                 "warehouse": str(wh),
                 "delivery_date": _delivery_interval_date(d),
                 "is_auto": _is_auto_attrs(d),
@@ -372,11 +380,13 @@ def normalize_and_merge(
             k = f"stock:{rid}"
             wh = (s.get("warehouse") or {}).get("name") or s.get("clearingWarehouseName") or ""
             st_raw = str(s.get("state") or "")
+            sh_raw = str(s.get("shipmentType") or "")
             tabs["stock"][k] = {
                 "key": k,
                 "id": rid,
                 "date": str(s.get("createdAt") or s.get("documentDate") or "")[:10],
                 "status": STATE_RU.get(st_raw, st_raw),
+                "shipment": SHIPMENT_RU.get(sh_raw, sh_raw),
                 "warehouse": str(wh),
                 "delivery_date": _delivery_interval_date(s),
                 "is_auto": _is_auto_attrs(s),
@@ -399,11 +409,13 @@ def normalize_and_merge(
             k = f"supply:{rid}"
             wh = (sp.get("warehouse") or {}).get("name") or ""
             st_raw = str(sp.get("state") or "")
+            sh_raw = str(sp.get("shipmentType") or "")
             tabs["supply"][k] = {
                 "key": k,
                 "id": rid,
                 "date": str(sp.get("documentDate") or sp.get("createdAt") or "")[:10],
                 "status": STATE_RU.get(st_raw, st_raw),
+                "shipment": SHIPMENT_RU.get(sh_raw, sh_raw),
                 "warehouse": str(wh),
                 "delivery_date": _delivery_interval_date(sp),
                 "is_auto": _is_auto_attrs(sp),
@@ -557,12 +569,15 @@ def format_alert(
             vol_parts.append(f"{boxes} кор.")
         vol = " · ".join(vol_parts)
         wh = html.escape(str(rec.get("warehouse") or ""))
+        sh = html.escape(str(rec.get("shipment") or ""))
         st = html.escape(str(rec.get("status") or ""))
         auto = " (авто)" if rec.get("is_auto") else ""
         dlv = f" · до {fmt_date_short(rec.get('delivery_date'))}" if rec.get("delivery_date") else ""
         chunks = [f"<b>№{rid}</b>"]
         if dt:
             chunks.append(dt)
+        if sh:
+            chunks.append(sh)
         if vol:
             chunks.append(vol)
         if wh:
@@ -746,7 +761,7 @@ def run() -> dict:
             sig_map[tup] = {"key": rec["key"], "sku": str(rec["sku"]), "date": str(rec["date"])}
     updated_empty_sigs = list(sig_map.values())[-500:]
 
-    if seed or not state.get("seeded_at"):
+    if seed or (not state.get("seeded_at") and os.environ.get("INITIAL_ACTIVE_ALERT") != "1"):
         new_state = {
             "seeded_at": now_msk.isoformat(timespec="seconds"),
             "updated_at": now_msk.isoformat(timespec="seconds"),
@@ -791,6 +806,69 @@ def run() -> dict:
             raise RuntimeError("Missing OWNER_DM_CHAT_ID")
         receipt = send_telegram(tg_tok, owner_dm, text, is_silent_msk(now_msk))
         return {"ok": True, "action": "draft_dm_sent", "telegram": receipt, "counts": counts, "preview": text}
+
+    if os.environ.get("INITIAL_ACTIVE_ALERT") == "1":
+        # One-time starting snapshot of CURRENT active requests to channel + seed full baseline
+        inactive_words = ("завершен", "отменен", "закрыта", "отклонено", "completed", "cancelled", "closed")
+        active_by_tab: dict[str, list[dict]] = {}
+        for t in ("drafts", "stock", "supply"):
+            act = [
+                r for r in merged[t].values()
+                if not any(w in str(r.get("status") or "").lower() for w in inactive_words)
+            ]
+            act.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("id") or "")), reverse=True)
+            if act:
+                active_by_tab[t] = act
+        # For utilization: show currently "Утилизируется" + recent "Утилизировано" (last 10 days)
+        cutoff_u = (now_msk.date() - datetime.timedelta(days=10)).isoformat()
+        act_u = [
+            r for r in merged["utilization"].values()
+            if str(r.get("status") or "") == "Утилизируется" or str(r.get("date") or "") >= cutoff_u
+        ]
+        act_u.sort(key=lambda x: (str(x.get("status") or "") == "Утилизируется", str(x.get("date") or ""), str(x.get("id") or "")), reverse=True)
+        if act_u:
+            active_by_tab["utilization"] = act_u
+
+        raw_body = format_alert(active_by_tab, lk_meta, bool(api_snap and api_snap.get("ok")))
+        # Replace default "новые заявки" header with Nikol's approved starting-slice header
+        text = raw_body.replace(
+            "<b>Ozon · Новые заявки на вывоз и утилизацию</b>\n"
+            f'@GiuliaK, появились новые заявки в разделе <a href="{RETURNS_URL}">Заявки на вывоз и утилизацию</a>:',
+            "<b>Ozon · Текущие заявки на вывоз и утилизацию (стартовый срез)</b>\n"
+            f'@GiuliaK, запускаем автоконтроль всех 4 разделов (<a href="{RETURNS_URL}">Черновики, Вывоз со склада — ПВЗ / курьер / самовывоз, Вывоз с поставки, Утилизация</a>).\n'
+            "Ниже — <b>текущие</b> активные заявки на сейчас, а дальше по будням в 10:20 будут приходить только свежие новые:",
+            1,
+        )
+        tg_tok = str(cfg.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        chat_id = str(os.environ.get("OZ_RETURNS_CHAT_ID") or cfg.get("TELEGRAM_CHAT_ID") or "").strip()
+        if dry:
+            return {"ok": True, "action": "initial_active_preview", "counts": counts, "active_counts": {k: len(v) for k, v in active_by_tab.items()}, "preview": text}
+        if not tg_tok or not chat_id:
+            raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
+        receipt = send_telegram(tg_tok, chat_id, text, is_silent_msk(now_msk))
+        new_state = {
+            "seeded_at": now_msk.isoformat(timespec="seconds"),
+            "updated_at": now_msk.isoformat(timespec="seconds"),
+            "counts": counts,
+            "known_keys": all_keys,
+            "known_empty_util_sigs": updated_empty_sigs,
+            "initial_alert_message_id": receipt["message_id"],
+            "last_sent_at": now_msk.isoformat(timespec="seconds"),
+            "last_message_id": receipt["message_id"],
+        }
+        atomic_json(STATE_PATH, new_state)
+        return {
+            "ok": True,
+            "action": "initial_active_sent_and_seeded",
+            "counts": counts,
+            "active_counts": {k: len(v) for k, v in active_by_tab.items()},
+            "known_total": len(all_keys),
+            "lk_meta": lk_meta,
+            "api_ok": bool(api_snap and api_snap.get("ok")),
+            "telegram": receipt,
+            "preview": text,
+            "checked_at": now_msk.isoformat(timespec="seconds"),
+        }
 
     new_by_tab = diff_new(merged, known_keys)
     new_total = sum(len(v) for v in new_by_tab.values())

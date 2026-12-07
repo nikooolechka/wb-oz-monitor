@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -25,14 +26,16 @@ CTX = ssl._create_unverified_context()
 
 ENV = {}
 try:
-    for ln in open(os.path.join(ASFARM, "oz_pos.env"), encoding="utf-8"):
+    for ln in open(os.path.join(ASFARM, "oz_pos.env"), encoding="utf-8-sig"):
         if "=" in ln and not ln.strip().startswith("#"):
             k, v = ln.strip().split("=", 1)
             ENV[k.strip()] = v.strip()
 except Exception:
     pass
 
-VPS_UPLOAD_URL = ENV.get("OZ_RETURNS_VPS_URL", "")
+VPS_UPLOAD_URL = ENV.get("OZ_RETURNS_VPS_URL") or (
+    ENV["VPS_URL"].replace("/update", "/oz-returns-update") if ENV.get("VPS_URL") else ""
+)
 VPS_KEY = ENV.get("VPS_KEY", "")
 COMPANY_ID = ENV.get("OZON_COMPANY_ID", "189077")
 
@@ -65,15 +68,32 @@ def acquire_instance(name=r"Local\ASFarm_Ozon_Returns_189077"):
     _INSTANCE_LOCK = handle
     return True
 
+def cleanup_ozseller_orphans():
+    """Stop ONLY Chrome processes explicitly tied to our own asfarm\\ozseller profile."""
+    try:
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"name='chrome.exe'\" | "
+             "Where-Object { $_.CommandLine -like '*asfarm\\ozseller*' } | "
+             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+            timeout=15, capture_output=True,
+        )
+        time.sleep(1.5)
+    except Exception:
+        pass
+
+
 def watchdog(sec=180):
     def _k():
         log("WATCHDOG_KILL")
+        cleanup_ozseller_orphans()
         os._exit(2)
     t = threading.Timer(sec, _k)
     t.daemon = True
     t.start()
 
 def make_driver():
+    cleanup_ozseller_orphans()
     for f in glob.glob(os.path.join(PROF, "Singleton*")):
         try:
             os.remove(f)
