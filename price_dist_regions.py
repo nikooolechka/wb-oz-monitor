@@ -1521,6 +1521,47 @@ def s3_put_public(bucket: str, key: str, content_bytes: bytes,
     return url, local_sha
 
 
+def s3_delete(bucket: str, key: str, access_key: str, secret_key: str) -> int:
+    """Удаляет объект из Yandex Object Storage (AWS SigV4 DELETE)."""
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    amz_date = now_utc.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now_utc.strftime("%Y%m%d")
+    host = "storage.yandexcloud.net"
+    canonical_uri = "/" + urllib.parse.quote(f"{bucket}/{key}", safe="/-_.~")
+    signed_headers_dict = {
+        "host": host,
+        "x-amz-content-sha256": empty_sha,
+        "x-amz-date": amz_date,
+    }
+    sorted_keys = sorted(signed_headers_dict.keys())
+    canonical_headers = "".join(f"{k}:{signed_headers_dict[k]}\n" for k in sorted_keys)
+    signed_headers_str = ";".join(sorted_keys)
+    canonical_request = "\n".join(["DELETE", canonical_uri, "", canonical_headers, signed_headers_str, empty_sha])
+    credential_scope = f"{date_stamp}/{S3_REGION}/s3/aws4_request"
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256", amz_date, credential_scope,
+        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+    ])
+    k_date = _hmac_sha256(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, S3_REGION)
+    k_service = _hmac_sha256(k_region, "s3")
+    k_signing = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    auth_header = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers_str}, Signature={signature}"
+    )
+    url = f"{S3_ENDPOINT}{canonical_uri}"
+    req = urllib.request.Request(url, headers={
+        "Authorization": auth_header,
+        "x-amz-content-sha256": empty_sha,
+        "x-amz-date": amz_date,
+    }, method="DELETE")
+    with urllib.request.urlopen(req, timeout=60, context=CTX) as r:
+        return r.status
+
+
 # ── GITHUB DASHBOARD AUTO-UPDATER ────────────────────────────────────────────
 
 def build_dashboard_link_label(months: list[dict[str, Any]]) -> str:
@@ -1577,11 +1618,15 @@ def update_dashboard_card_link(pat: str, dash_url: str, months: list[dict[str, A
     raise RuntimeError("GitHub PUT automations.json: 3 конфликта 409 подряд")
 
 
-# ── TELEGRAM NOTIFICATION (QUIET HOURS RESPECTED) ────────────────────────────
+# ── TELEGRAM NOTIFICATION (CHANNEL «АС ФАРМ ИЗМЕНЕНИЯ», QUIET HOURS RESPECTED) ─
 
-def send_owner_telegram(cfg: dict[str, str], text: str) -> bool:
+def send_telegram_msg(cfg: dict[str, str], text: str, *, to_channel: bool = True) -> bool:
     bot = cfg.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat = cfg.get("OWNER_DM_CHAT_ID", "").strip() or "339473235"
+    chat = (
+        cfg.get("TELEGRAM_CHAT_ID", "").strip()
+        if to_channel
+        else (cfg.get("OWNER_DM_CHAT_ID", "").strip() or "339473235")
+    )
     if not bot or not chat:
         return False
     now = dt.datetime.now(MSK)
@@ -1601,6 +1646,36 @@ def send_owner_telegram(cfg: dict[str, str], text: str) -> bool:
         retries=2,
     )
     return st == 200
+
+
+def send_owner_telegram(cfg: dict[str, str], text: str) -> bool:
+    return send_telegram_msg(cfg, text, to_channel=False)
+
+
+def send_channel_telegram(cfg: dict[str, str], text: str) -> bool:
+    return send_telegram_msg(cfg, text, to_channel=True)
+
+
+def format_channel_report_message(bounds: dict[str, Any], oz_kept: int, oz_prods: int, oz_regs: int,
+                                  wb_kept: int, wb_prods: int, wb_regs: int,
+                                  dash_url: str, all_yms: list[str]) -> str:
+    """Аккуратный пост в канал «АС Фарм изменения» со ссылками, вшитыми в слова (без сырых URL)."""
+    ym = bounds["ym"]
+    direct_month_url = f"{dash_url}#m=oz&ym={ym}"
+    cmp_yms = ",".join(all_yms[-3:])
+    cmp_url = f"{dash_url}#m=oz&cmp={cmp_yms}"
+    cmp_part = (
+        f' · <a href="{cmp_url}">сравнить месяцы</a>'
+        if len(all_yms) >= 2
+        else ""
+    )
+    return (
+        f"📊 <b>Цены покупок по регионам (Ozon + WB) — собран отчёт за {bounds['label_nom']}</b>\n"
+        f"Отчёт показывает, по каким фактическим ценам (с СПП) покупали товары в каждом регионе с шагом 25 ₽.\n\n"
+        f"• Ozon: {_fmt_num(oz_kept).replace(',', ' ')} зак. · {oz_prods} тов. · {oz_regs} рег.\n"
+        f"• WB: {_fmt_num(wb_kept).replace(',', ' ')} прод. · {wb_prods} тов. · {wb_regs} рег.\n\n"
+        f'👉 <a href="{direct_month_url}">Открыть дашборд за {bounds["label_nom"]}</a>{cmp_part}'
+    )
 
 
 # ── STATE, MONTHS STORE & MAIN ───────────────────────────────────────────────
@@ -1806,25 +1881,33 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError("Нет STATUS_PAT для обновления дашборда automations.json")
         receipt["dashboard"] = update_dashboard_card_link(pat, dash_url, all_months, ym)
 
+    channel_notified = False
+    if not args.no_notify:
+        msg = format_channel_report_message(
+            bounds,
+            oz_ds["kept"], len(oz_ds["prods"]), oz_ds["regions_count"],
+            wb_ds["kept"], len(wb_ds["prods"]), wb_ds["regions_count"],
+            dash_url, [m["ym"] for m in all_months],
+        )
+        channel_notified = send_channel_telegram(cfg, msg)
+        receipt["channel_notified"] = channel_notified
+
+    prev_entry = (state.get("months") or {}).get(ym) or {}
     state.setdefault("months", {})[ym] = {
         "label": bounds["label_nom"],
         "oz_kept": oz_ds["kept"],
         "wb_kept": wb_ds["kept"],
         "generated_at": dt.datetime.now(MSK).isoformat(timespec="seconds"),
+        "channel_notified": bool(channel_notified or prev_entry.get("channel_notified")),
+        "channel_notified_at": (
+            dt.datetime.now(MSK).isoformat(timespec="seconds")
+            if channel_notified
+            else prev_entry.get("channel_notified_at", "")
+        ),
     }
     state["dashboard_url"] = dash_url
     state["dashboard_sha256"] = dash_sha
     save_state(state_path, state)
-
-    if not args.no_notify:
-        direct_month_url = f"{dash_url}#m=oz&ym={ym}"
-        msg = (
-            f"📊 <b>Цены покупок по регионам — добавлен {bounds['label_nom']}</b>\n"
-            f"• Ozon: {_fmt_num(oz_ds['kept']).replace(',', ' ')} зак. ({len(oz_ds['prods'])} тов., {oz_ds['regions_count']} рег.)\n"
-            f"• WB: {_fmt_num(wb_ds['kept']).replace(',', ' ')} прод. ({len(wb_ds['prods'])} тов., {wb_ds['regions_count']} рег.)\n"
-            f"🔗 <a href=\"{direct_month_url}\">Открыть дашборд ({len(all_months)} мес. + сравнение)</a>"
-        )
-        receipt["notified"] = send_owner_telegram(cfg, msg)
 
     return receipt
 
