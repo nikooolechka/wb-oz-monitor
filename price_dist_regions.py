@@ -550,12 +550,8 @@ def check_wb_month_closed(bounds: dict[str, Any], wb_fin_tok: str) -> tuple[bool
     return max_to >= bounds["last_date"], max_to, len(intersect)
 
 
-def collect_wb_raw(bounds: dict[str, Any], wb_fin_tok: str, cache_file: Path,
-                   refresh: bool = False) -> list[dict[str, Any]]:
-    if cache_file.exists() and not refresh:
-        log(f"WB кэш: {cache_file}")
-        return json.loads(cache_file.read_text(encoding="utf-8"))
-
+def _fetch_wb_detailed_range(date_from: str, date_to: str, wb_fin_tok: str,
+                             period: str | None = None) -> list[dict[str, Any]]:
     headers = {"Authorization": wb_fin_tok, "Content-Type": "application/json"}
     all_rows: list[dict[str, Any]] = []
     seen_rrd: set[int] = set()
@@ -564,13 +560,15 @@ def collect_wb_raw(bounds: dict[str, Any], wb_fin_tok: str, cache_file: Path,
 
     while True:
         page += 1
-        body = {
-            "dateFrom": bounds["first_date"],
-            "dateTo": bounds["last_date"],
+        body: dict[str, Any] = {
+            "dateFrom": date_from,
+            "dateTo": date_to,
             "limit": 100000,
             "rrdId": rrd_id,
         }
-        log(f"WB Finance /detailed стр.{page} за {bounds['first_date']}..{bounds['last_date']} (rrdId={rrd_id})")
+        if period:
+            body["period"] = period
+        log(f"WB Finance /detailed ({period or 'weekly'}) стр.{page} за {date_from}..{date_to} (rrdId={rrd_id})")
         st, data, hdrs = _http_json(
             "https://finance-api.wildberries.ru/api/finance/v1/sales-reports/detailed",
             headers,
@@ -603,15 +601,58 @@ def collect_wb_raw(bounds: dict[str, Any], wb_fin_tok: str, cache_file: Path,
                     max_rrd = rid
             all_rows.append(row)
             added += 1
-        log(f"WB Finance стр.{page}: получено {len(batch)}, новых {added}, всего {len(all_rows)}")
+        log(f"WB Finance ({period or 'weekly'}) стр.{page}: получено {len(batch)}, новых {added}, всего {len(all_rows)}")
         if len(batch) < 100000 or added == 0 or max_rrd == rrd_id:
             break
         rrd_id = max_rrd
         time.sleep(62)
 
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    cache_file.write_text(json.dumps(all_rows, ensure_ascii=False), encoding="utf-8")
     return all_rows
+
+
+def plan_wb_fetch_windows(first_date: str, last_date: str, max_weekly_date_to: str) -> list[tuple[str, str, str]]:
+    """Строит план выгрузки WB за месяц: закрытые недели через weekly + незакрытый хвост месяца через daily."""
+    if max_weekly_date_to and max_weekly_date_to >= last_date:
+        return [(first_date, last_date, "weekly")]
+    windows: list[tuple[str, str, str]] = []
+    if max_weekly_date_to and max_weekly_date_to >= first_date:
+        windows.append((first_date, max_weekly_date_to, "weekly"))
+        tail_start = (dt.date.fromisoformat(max_weekly_date_to) + dt.timedelta(days=1)).isoformat()
+    else:
+        tail_start = first_date
+    if tail_start <= last_date:
+        windows.append((tail_start, last_date, "daily"))
+    return windows
+
+
+def collect_wb_raw(bounds: dict[str, Any], wb_fin_tok: str, cache_file: Path,
+                   refresh: bool = False, max_weekly_date_to: str = "") -> list[dict[str, Any]]:
+    if cache_file.exists() and not refresh:
+        log(f"WB кэш: {cache_file}")
+        return json.loads(cache_file.read_text(encoding="utf-8"))
+
+    windows = plan_wb_fetch_windows(bounds["first_date"], bounds["last_date"], max_weekly_date_to)
+    merged: list[dict[str, Any]] = []
+    seen_rrd: set[int] = set()
+    for idx, (d_from, d_to, period) in enumerate(windows):
+        if idx > 0:
+            log("Пауза 62с между weekly и daily выгрузкой WB Finance API...")
+            time.sleep(62)
+        chunk = _fetch_wb_detailed_range(
+            d_from, d_to, wb_fin_tok,
+            period=("daily" if period == "daily" else None),
+        )
+        for row in chunk:
+            rid = int(row.get("rrdId") or 0)
+            if rid and rid in seen_rrd:
+                continue
+            if rid:
+                seen_rrd.add(rid)
+            merged.append(row)
+
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+    return merged
 
 
 def build_wb_dataset(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1671,7 +1712,7 @@ def format_channel_report_message(bounds: dict[str, Any], oz_kept: int, oz_prods
     )
     return (
         f"📊 <b>Цены покупок по регионам (Ozon + WB) — собран отчёт за {bounds['label_nom']}</b>\n"
-        f"Отчёт показывает, по каким фактическим ценам (с СПП) покупали товары в каждом регионе с шагом 25 ₽.\n\n"
+        f"Отчёт показывает, по каким фактическим ценам (с СПП) покупали товары в каждом регионе.\n\n"
         f"• Ozon: {_fmt_num(oz_kept).replace(',', ' ')} зак. · {oz_prods} тов. · {oz_regs} рег.\n"
         f"• WB: {_fmt_num(wb_kept).replace(',', ' ')} прод. · {wb_prods} тов. · {wb_regs} рег.\n\n"
         f'👉 <a href="{direct_month_url}">Открыть дашборд за {bounds["label_nom"]}</a>{cmp_part}'
@@ -1792,22 +1833,31 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     wb_fin_tok = ""
     wb_reports_count = 0
+    max_weekly_to = ""
     if not wb_cache.exists() or args.refresh:
         wb_fin_tok = resolve_wb_fin_token(cfg)
-        closed, max_to, wb_reports_count = check_wb_month_closed(bounds, wb_fin_tok)
-        log(f"WB готовность {ym}: closed={closed}, max_dateTo={max_to}, отчётов={wb_reports_count}")
-        if not closed and not args.allow_partial:
-            return {
-                "ok": True,
-                "status": "waiting_wb_close",
-                "month": ym,
-                "label": bounds["label_nom"],
-                "wb_max_date_to": max_to,
-                "expected_last_date": bounds["last_date"],
-            }
+        closed, max_weekly_to, wb_reports_count = check_wb_month_closed(bounds, wb_fin_tok)
+        log(f"WB weekly статус {ym}: weekly_closed={closed}, max_weekly_dateTo={max_weekly_to}, weekly_отчётов={wb_reports_count}")
 
     oz_raw = collect_ozon_raw(bounds, cfg, oz_cache, refresh=args.refresh)
-    wb_raw = collect_wb_raw(bounds, wb_fin_tok, wb_cache, refresh=args.refresh)
+    wb_raw = collect_wb_raw(bounds, wb_fin_tok, wb_cache, refresh=args.refresh, max_weekly_date_to=max_weekly_to)
+
+    # Проверяем, что WB-выгрузка реально покрыла последний день месяца (учитывая weekly + daily хвост!)
+    wb_sales_dates = [str(r.get("rrDate") or "")[:10] for r in wb_raw if r.get("sellerOperName") == "Продажа" and r.get("rrDate")]
+    wb_max_rr = max(wb_sales_dates) if wb_sales_dates else ""
+    if wb_max_rr < bounds["last_date"] and not args.allow_partial:
+        # Не оставляем неполный кэш на диске, чтобы завтрашний запуск (3-го/4-го) спокойно добрал полный месяц
+        if wb_cache.exists():
+            wb_cache.unlink(missing_ok=True)
+        log(f"WB данные за {ym} ещё не закрыли {bounds['last_date']} (макс rrDate={wb_max_rr}) — ждём следующий запуск")
+        return {
+            "ok": True,
+            "status": "waiting_wb_close",
+            "month": ym,
+            "label": bounds["label_nom"],
+            "wb_max_rr_date": wb_max_rr,
+            "expected_last_date": bounds["last_date"],
+        }
 
     oz_ds = build_ozon_dataset(oz_raw)
     wb_ds = build_wb_dataset(wb_raw)
