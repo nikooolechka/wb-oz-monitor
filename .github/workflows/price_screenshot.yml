@@ -40,6 +40,7 @@ jobs:
           OZON_API_KEY: ${{ secrets.OZON_API_KEY }}
           YM_KEY: ${{ secrets.YM_KEY }}
           GSHEETS_SA_JSON: ${{ secrets.GSHEETS_SA_JSON }}
+          ASFARM_PRICE_SCOPE: "hourly"
         run: pip install google-auth requests && python boevaya_write.py
       - name: Скрин цен → чат отдела (если свежие)
         env:

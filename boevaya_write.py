@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-# БОЕВОЙ почасовой писатель цен «Цены АС Фарм» Лист1 из Huckster (витрина) + API (базовые цены).
-# Заменяет сбор на ПК. Запуск: python boevaya_write.py        -> LIVE (пишет)
+# БОЕВОЙ почасовой писатель цен «Цены АС Фарм» Лист1 по витринам маркетплейсов и базовым ценам продавца.
+# Витрина ЯМ через Windows-агенты. Запуск: python boevaya_write.py        -> LIVE (пишет)
 #                               python boevaya_write.py dry    -> только печать, без записи
-# Витрина (ВБ D/E, Озон K/L, ЯМ Q/R) = Huckster market_price/market_card_price.
+# Витрина (ВБ D/E, Озон K/L) = Huckster market_price/market_card_price.
 #   статус "Работает"+цена>0 -> число; OOS-статус -> "не в продаже"; иначе -> "ошибка";
 #   товара нет в Huckster -> ячейку НЕ трогаем (оставляем прежнее).
 # База (ВБ C до-СПП = WB API; Озон J = Seller API; ЯМ P = Partner API) — как у ПК.
@@ -11,9 +11,17 @@ import os, re, json, ssl, sys, datetime, urllib.request, urllib.parse
 from zoneinfo import ZoneInfo
 from google.oauth2 import service_account
 import google.auth.transport.requests as gtr
+from ym_pc_route import OFF_STATUSES as YM_OFF_STATUSES, fetch as fetch_ym_pc
+from ym_price_schedule import ym_current, update_health
+from pathlib import Path
+
+SCOPE = os.environ.get("ASFARM_PRICE_SCOPE", "hourly")
+if SCOPE not in ("hourly", "yandex"):
+    raise ValueError("Unknown price scope")
+YANDEX = SCOPE == "yandex"
 
 DRY = (len(sys.argv) > 1 and sys.argv[1] == "dry")
-CTX = ssl._create_unverified_context()
+CTX = ssl.create_default_context()
 SA = os.environ.get("GSHEETS_SA_FILE", os.path.expanduser("~/Desktop/files/claude-sheets-497816-f533a416fa81.json"))
 SAJSON = os.environ.get("GSHEETS_SA_JSON", "").strip()
 SID = "1fIXDZIwbRwPXUNoqT3sGoYxfmLl4fbN7TJ5YVt4_DxM"; SHEET = "Лист1"
@@ -29,6 +37,7 @@ WB_SKU = {"dental100":205348527,"dental100zemlyanika":583154383,"dental100banan"
 "criogel1l":93054004,"criogel5":388153628,"cryolipolysis25":76942273,"cryolipolysis50":87180591,
 "criol25new":97076035,"criol50":144662550,"optikaspraynew":206024627,"zubpastadet":917665198,"oralcherry":1055320329}
 OOS = "не в продаже"; ERR = "ошибка"; STALE = "не обновляется"
+YM_SHOP = "22610087"
 OOS_STATUSES = {"нет на складе", "out_of_stock", "нет в наличии", "outofstock"}
 STALE_H = 8   # last_update старше -> Huckster отвалился по товару (не в продаже тут ни при чём): не пишем старое число, ставим пометку
 
@@ -50,27 +59,34 @@ GID = [s["properties"]["sheetId"] for s in gapi("GET", f"https://sheets.googleap
 snapshot=gapi("GET",f"https://sheets.googleapis.com/v4/spreadsheets/{SID}?ranges={qq(SHEET+'!A1:AZ100')}&includeGridData=true")
 headers=snapshot["sheets"][0]["data"][0]["rowData"][0]["values"]
 expected={2:"цена до СПП",3:"цена с спп",4:"цена с кошельком",9:"Текущая цена",10:"Цена с другими банками",11:"Цена с Озон картой",15:"Цена продажи",16:"Цена до СПП",17:"Цена с СПП"}
+expected = {i: name for i, name in expected.items() if (i >= 15) == YANDEX}
+health_path = Path("data/price_source_health.json")
+previous = json.loads(health_path.read_text()) if health_path.exists() else {}
+if YANDEX and ym_current(previous, headers[14].get("note", ""), datetime.datetime.now(ZoneInfo("Europe/Moscow"))):
+    print("[YM_WINDOW] Уже проверены цены текущего окна")
+    sys.exit(0)
 for index,name in expected.items():assert headers[index].get("formattedValue","").strip().lower()==name.lower(),("Price header moved",index)
 
 # ---- Huckster ----
 def hpost(p, b):
     r = urllib.request.Request(HBASE + p, data=json.dumps(b).encode(), headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"Mozilla/5.0"}, method="POST")
     return urllib.request.urlopen(r, context=CTX, timeout=30)
-hh = hpost("/md5", {"input": HPASS}).read().decode()
-resp = hpost("/auth/credentials", {"userName": HUSER, "password": hh}); sc = resp.getheader("Set-Cookie")
-sid = re.search(r"ss-id=([^;]+)", sc).group(1); pid = re.search(r"ss-pid=([^;]+)", sc).group(1)
-HH = {"Content-Type":"application/json","Accept":"application/json","User-Agent":"Mozilla/5.0","Cookie":f"ss-id={sid}; ss-pid={pid}"}
+if not YANDEX:
+    hh = hpost("/md5", {"input": HPASS}).read().decode()
+    resp = hpost("/auth/credentials", {"userName": HUSER, "password": hh}); sc = resp.getheader("Set-Cookie")
+    sid = re.search(r"ss-id=([^;]+)", sc).group(1); pid = re.search(r"ss-pid=([^;]+)", sc).group(1)
+    HH = {"Content-Type":"application/json","Accept":"application/json","User-Agent":"Mozilla/5.0","Cookie":f"ss-id={sid}; ss-pid={pid}"}
 def huck(mp, shop):
     r = urllib.request.Request(HBASE + "/markets/integrations/repricer/items/list",
         data=json.dumps({"marketplace": mp, "shop_id": shop, "limit": 200, "offset": 0}).encode(), headers=HH, method="POST")
     out = {}
     for it in json.loads(urllib.request.urlopen(r, context=CTX, timeout=30).read()).get("result", []):
-        out[norm(it.get("uid", ""))] = {"mp": it.get("market_price"), "cp": it.get("market_card_price"),
+        out[norm(it.get("uid", ""))] = {"uid": it.get("uid"), "sku": str(it.get("sku") or ""), "mp": it.get("market_price"), "cp": it.get("market_card_price"),
                                         "st": it.get("parsing_status"), "lu": (it.get("last_update") or "")[:19]}
     return out
-HO = huck("ozon", "189077_FBO"); HW = huck("wildberries", "1884480"); HY = huck("yandex", "22610087")
-print(f"Huckster: ozon={len(HO)} wb={len(HW)} ym={len(HY)}")
-
+if not YANDEX:
+    HO = huck("ozon", "189077_FBO"); HW = huck("wildberries", "1884480")
+    print(f"Huckster: ozon={len(HO)} wb={len(HW)}")
 def _stale(lu):
     try:
         dt = datetime.datetime.strptime((lu or "")[:19], "%Y-%m-%dT%H:%M:%S")
@@ -87,7 +103,7 @@ def vit(rec, which):
         if _stale(rec.get("lu")):
             return STALE  # Huckster перестал обновлять этот товар -> не пишем старое число
         return int(round(v))
-    if norm(st) in {norm(x) for x in OOS_STATUSES}:
+    if st.casefold() in OOS_STATUSES:
         return OOS
     return ERR
 
@@ -130,55 +146,85 @@ def oz_prices(offer_ids):
         return out
     except Exception as e:
         print("Ozon API err", str(e)[:60]); return {}
-def ym_basic():
+def ym_catalog(articles):
+    prices, offers = {}, {}
     try:
-        r = urllib.request.Request(f"https://api.partner.market.yandex.ru/businesses/{YM_BIZ}/offer-mappings?limit=200", data=b"{}", headers={"Api-Key": YM_KEY, "Content-Type": "application/json"}, method="POST")
-        out = {}
-        for om in json.loads(urllib.request.urlopen(r, context=CTX, timeout=60).read())["result"]["offerMappings"]:
-            o = om.get("offer", {}); bp = (o.get("basicPrice") or {}).get("value")
-            if bp is not None: out[norm(o.get("offerId", ""))] = int(round(bp))
-        return out
-    except Exception as e:
-        print("Partner API err", str(e)[:60]); return {}
+        request = urllib.request.Request(
+            f"https://api.partner.market.yandex.ru/businesses/{YM_BIZ}/offer-mappings?limit=200",
+            data=json.dumps({"offerIds": articles}).encode(),
+            headers={"Api-Key": YM_KEY, "Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(request, context=CTX, timeout=60) as response:
+            mappings = json.load(response)["result"]["offerMappings"]
+        for entry in mappings:
+            offer = entry["offer"]
+            article = offer["offerId"]
+            price = (offer.get("basicPrice") or {}).get("value")
+            if price is not None:
+                prices[norm(article)] = int(round(price))
+            statuses = [c.get("status") for c in offer.get("campaigns", [])
+                        if str(c.get("campaignId")) == YM_SHOP]
+            if len(statuses) == 1:
+                offers[article] = (str((entry.get("mapping") or {}).get("marketSku") or ""), statuses[0])
+        return prices, offers
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print("Partner API:", type(e).__name__)
+        return {}, {}
+
 
 # ---- читаем боевую: артикулы+строки, ВБ nmID из гиперссылок B ----
 def col(rng): return gapi("GET", f"https://sheets.googleapis.com/v4/spreadsheets/{SID}/values/{qq(SHEET+'!'+rng)}").get("values", [])
 # ВБ: B с гиперссылками -> nmID
-uu = f"https://sheets.googleapis.com/v4/spreadsheets/{SID}?ranges={qq(SHEET+'!B2:B60')}&fields=sheets(data(rowData(values(formattedValue,hyperlink,textFormatRuns(format(link(uri)))))))"
-rrB = gapi("GET", uu)["sheets"][0]["data"][0].get("rowData", [])
-wb_rows = []  # (art, row, nmID|None)
-for i, rw in enumerate(rrB):
-    vs = rw.get("values", [{}]); c = vs[0] if vs else {}
-    art = c.get("formattedValue")
-    if not art or not str(art).strip(): continue
-    link = c.get("hyperlink")
-    if not link:
-        for tr in (c.get("textFormatRuns") or []):
-            uri = (tr.get("format", {}).get("link") or {}).get("uri")
-            if uri: link = uri; break
-    nm = None
-    if link:
-        mm = re.search(r"/catalog/(\d+)/", link); nm = int(mm.group(1)) if mm else None
-    if nm is None: nm = WB_SKU.get(norm(art))
-    wb_rows.append((str(art).strip(), 2 + i, nm))
-# Строки без nmID (нет ссылки в B и нет в WB_SKU) -> доискиваем по vendorCode через Content API.
-# Это автоматика на будущее: новый товар не требует правки кода, достаточно чтобы на WB была создана карточка
-# с vendorCode = нашему текстовому артикулу (как у всех текущих товаров).
-if WB_TOKEN and os.environ.get("SKIP_WB_API") != "1" and any(nm is None for _, _, nm in wb_rows):
-    VCMAP = wb_vendorcode_map()
-    fixed = []
-    for art, row, nm in wb_rows:
-        if nm is None:
-            nm2 = VCMAP.get(norm(art))
-            if nm2:
-                nm = nm2
-            else:
-                print(f"[WB до-СПП] нет nmID для «{art}»: ни ссылки в B, ни в WB_SKU, ни карточки на WB с таким vendorCode — скорее всего товар ещё не выставлен на WB")
-        fixed.append((art, row, nm))
-    wb_rows = fixed
-Hb = col("H2:H60"); oz_rows = [(str(r[0]).strip(), 2 + i) for i, r in enumerate(Hb) if r and str(r[0]).strip()]
-Ob = col("O2:O60"); ym_rows = [(str(r[0]).strip(), 2 + i) for i, r in enumerate(Ob) if r and str(r[0]).strip()]
-
+wb_rows, oz_rows = [], []
+if not YANDEX:
+    uu = f"https://sheets.googleapis.com/v4/spreadsheets/{SID}?ranges={qq(SHEET+'!B2:B60')}&fields=sheets(data(rowData(values(formattedValue,hyperlink,textFormatRuns(format(link(uri)))))))"
+    rrB = gapi("GET", uu)["sheets"][0]["data"][0].get("rowData", [])
+    wb_rows = []  # (art, row, nmID|None)
+    for i, rw in enumerate(rrB):
+        vs = rw.get("values", [{}]); c = vs[0] if vs else {}
+        art = c.get("formattedValue")
+        if not art or not str(art).strip(): continue
+        link = c.get("hyperlink")
+        if not link:
+            for tr in (c.get("textFormatRuns") or []):
+                uri = (tr.get("format", {}).get("link") or {}).get("uri")
+                if uri: link = uri; break
+        nm = None
+        if link:
+            mm = re.search(r"/catalog/(\d+)/", link); nm = int(mm.group(1)) if mm else None
+        if nm is None: nm = WB_SKU.get(norm(art))
+        wb_rows.append((str(art).strip(), 2 + i, nm))
+    # Строки без nmID (нет ссылки в B и нет в WB_SKU) -> доискиваем по vendorCode через Content API.
+    # Это автоматика на будущее: новый товар не требует правки кода, достаточно чтобы на WB была создана карточка
+    # с vendorCode = нашему текстовому артикулу (как у всех текущих товаров).
+    if WB_TOKEN and os.environ.get("SKIP_WB_API") != "1" and any(nm is None for _, _, nm in wb_rows):
+        VCMAP = wb_vendorcode_map()
+        fixed = []
+        for art, row, nm in wb_rows:
+            if nm is None:
+                nm2 = VCMAP.get(norm(art))
+                if nm2:
+                    nm = nm2
+                else:
+                    print(f"[WB до-СПП] нет nmID для «{art}»: ни ссылки в B, ни в WB_SKU, ни карточки на WB с таким vendorCode — скорее всего товар ещё не выставлен на WB")
+            fixed.append((art, row, nm))
+        wb_rows = fixed
+    Hb = col("H2:H60"); oz_rows = [(str(r[0]).strip(), 2 + i) for i, r in enumerate(Hb) if r and str(r[0]).strip()]
+ym_rows = []
+ym_links = {}
+if YANDEX:
+    for rownum, rowdata in enumerate(snapshot["sheets"][0]["data"][0]["rowData"][1:], 2):
+        cells = rowdata.get("values", [])
+        if len(cells) <= 14 or not cells[14].get("formattedValue", "").strip():
+            continue
+        cell = cells[14]
+        article = cell["formattedValue"].strip()
+        if rownum > 60 or article in ym_links:
+            raise ValueError("Проверить границы или повтор артикула в блоке ЯМ")
+        ym_rows.append((article, rownum))
+        link = cell.get("hyperlink", "") or next((run.get("format", {}).get("link", {}).get("uri", "") for run in cell.get("textFormatRuns", []) if run.get("format", {}).get("link")), "")
+        ym_links[article] = link.split("?")[0]
+    if not ym_rows:
+        raise ValueError("Нет артикулов ЯМ в колонке O")
 def wb_cell(rng):
     try: return gapi("GET", f"https://sheets.googleapis.com/v4/spreadsheets/{SID}/values/{qq(SHEET+'!'+rng)}").get("values", [[""]])[0][0]
     except Exception: return ""
@@ -194,15 +240,15 @@ def resolve_wbapi():
     if res:  # успех -> помечаем окно (AZ1), чтобы не дёргать WB повторно на следующих тиках
         gapi("PUT", f"https://sheets.googleapis.com/v4/spreadsheets/{SID}/values/{qq(SHEET+'!AZ1')}?valueInputOption=RAW", {"values": [[tag]]})
     return res
-wbapi = resolve_wbapi()
-ozapi = oz_prices([a for a, _ in oz_rows])
-ymapi = ym_basic()
+wbapi = {} if YANDEX else resolve_wbapi()
+ozapi = {} if YANDEX else oz_prices([a for a, _ in oz_rows])
+ymapi, ym_offers = ym_catalog([art for art, _ in ym_rows]) if YANDEX else ({}, {})
 print(f"API: wb_доСПП={len(wbapi)} oz_J={len(ozapi)} ym_P={len(ymapi)}")
 
 writes = []  # {range, value}
 source_errors = []
-if not ozapi:source_errors.append({"market":"ОЗОН","article":"Seller API","cell":"J","reason":"Нет базовых цен API"})
-if not ymapi:source_errors.append({"market":"ЯМ","article":"Partner API","cell":"P","reason":"Нет базовых цен API"})
+if not YANDEX and not ozapi:source_errors.append({"market":"ОЗОН","article":"Seller API","cell":"J","reason":"Нет базовых цен API"})
+if YANDEX and not ymapi:source_errors.append({"market":"ЯМ","article":"Partner API","cell":"P","reason":"Нет базовых цен API"})
 row_article = {("WB", row):art for art,row,_ in wb_rows}
 row_article.update({("ОЗОН", row):art for art,row in oz_rows}); row_article.update({("ЯМ", row):art for art,row in ym_rows})
 def put(col_letter, row, val):
@@ -230,14 +276,33 @@ for art, row in oz_rows:
         print("[OZ_SOURCE_ERROR] " + json.dumps({"article": art, "source": rec}, ensure_ascii=False), flush=True)
     put("K", row, vit(rec, "mp"))
     put("L", row, vit(rec, "cp"))
-# ЯМ: P=API, Q=Huckster mp, R=Huckster cp
-for art, row in ym_rows:
-    n = norm(art)
-    if n in ymapi: put("P", row, ymapi[n])
-    rec = HY.get(n)
-    put("Q", row, vit(rec, "mp"))
-    put("R", row, vit(rec, "cp"))
-
+# P is the seller's base price. Q/R are read together from the seller's own storefront offer.
+if YANDEX:
+    ym_items = [{"article": art, "url": ym_links[art], "sku": ym_offers[art][0], "status": ym_offers[art][1]}
+                for art, _ in ym_rows if ym_links.get(art) and art in ym_offers and ym_offers[art][0]
+                and ym_offers[art][1] in ("PUBLISHED", *YM_OFF_STATUSES)]
+    try:
+        ym_results, ym_attempts, ym_diagnostics = fetch_ym_pc(gapi, ym_items)
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        ym_results, ym_attempts, ym_diagnostics = {}, [], ["Ошибка связи с ПК: " + type(exc).__name__]
+    ym_sources = ", ".join(dict.fromkeys(rec["node"] for rec in ym_results.values()))
+    print("[YM_PC] " + json.dumps({"attempts":ym_attempts,"accepted":len(ym_results),"details":ym_diagnostics},ensure_ascii=False))
+    for art, row in ym_rows:
+        put("P", row, ymapi.get(norm(art), ERR))
+        result = ym_results.get(art)
+        if not result:
+            reason = next((s for s in reversed(ym_diagnostics) if s.startswith(art + ":")), None)
+            if not reason and art in ym_offers and ym_offers[art][1] not in ("PUBLISHED", *YM_OFF_STATUSES):
+                reason = f"статус ЯМ API: {ym_offers[art][1]}"
+            source_errors.append({"market":"ЯМ","article":art,"cell":f"Q{row}:R{row}",
+                                  "reason":reason or ("не подтверждён сбор с ПК" if ym_links[art] else "нет ссылки на карточку в O")})
+            continue
+        if result["state"] == "no_stock":
+            put("Q", row, OOS)
+            put("R", row, OOS)
+        else:
+            put("Q", row, result["q"])
+            put("R", row, result["r"])
 print(f"ячеек к записи: {len(writes)}")
 if DRY:
     for rng, v in writes: print(f"  {rng} = {v}")
@@ -251,19 +316,22 @@ gapi("POST", f"https://sheets.googleapis.com/v4/spreadsheets/{SID}/values:batchU
 ts = msk().strftime("%Y-%m-%d %H:%M")
 col_idx = {"B": 1, "H": 7, "O": 14}
 reqs = []
-for c, lbl in (("B", "ВБ"), ("H", "ОЗ"), ("O", "ЯМ")):
+blocks = (("O", "ЯМ"),) if YANDEX else (("B", "ВБ"), ("H", "ОЗ"))
+for c, lbl in blocks:
     market={"B":"WB","H":"ОЗОН","O":"ЯМ"}[c]
     errors=[x for x in source_errors if x["market"]==market]
     note = (f"{lbl} ЧАСТИЧНОЕ обновление {ts}; не обновлены: "+", ".join(sorted({x["article"]for x in errors}))) if errors else f"{lbl} обновлено {ts} (Huckster, облако)"
+    if market == "ЯМ":
+        note += f" · витрина с ПК {ym_sources or '—'}, подтверждено {len(ym_results)}/{len(ym_rows)}" if errors else ""
+        if not errors:
+            note = f"ЯМ обновлено {ts} (витрина с ПК {ym_sources}, подтверждено {len(ym_results)}/{len(ym_rows)})"
     reqs.append({"updateCells": {"range": {"sheetId": GID, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": col_idx[c], "endColumnIndex": col_idx[c] + 1},
                                  "rows": [{"values": [{"note": note}]}], "fields": "note"}})
 gapi("POST", f"https://sheets.googleapis.com/v4/spreadsheets/{SID}:batchUpdate", {"requests": reqs})
-print(f"[OK] записано {len(writes)} ячеек, штампы B1/H1/O1 {ts}")
+print(f"[OK] записано {len(writes)} ячеек, обновление {SCOPE} {ts}")
 
-health={"checked_at":datetime.datetime.now(ZoneInfo("Europe/Moscow")).isoformat(),"errors":source_errors,"complete":not source_errors,"written_cells":len(writes)}
-os.makedirs("data",exist_ok=True)
-with open("data/price_source_health.json.tmp","w")as f:json.dump(health,f,ensure_ascii=False,indent=2)
-os.replace("data/price_source_health.json.tmp","data/price_source_health.json")
+receipt = {"attempts": ym_attempts, "diagnostics": ym_diagnostics, "expected": len(ym_rows), "offers": ym_results} if YANDEX else None
+health = update_health(previous, source_errors, len(writes), datetime.datetime.now(ZoneInfo("Europe/Moscow")).isoformat(), receipt)
 # Read the final values back; protected formulas/format/merges are verified by the audit.
 values=col("A1:AZ100")
 for rng,value in writes:
@@ -273,4 +341,7 @@ for rng,value in writes:
     if isinstance(value,(float,int)):
         assert abs(float(str(actual).replace(" ","").replace("\u00a0","").replace(",","."))-float(value))<0.01,(address,"readback mismatch")
     else:assert str(actual)==str(value),(address,"readback mismatch")
+os.makedirs("data",exist_ok=True)
+with open("data/price_source_health.json.tmp","w")as f:json.dump(health,f,ensure_ascii=False,indent=2)
+os.replace("data/price_source_health.json.tmp","data/price_source_health.json")
 print("[PRICE_SOURCE_HEALTH] "+json.dumps(health,ensure_ascii=False))
