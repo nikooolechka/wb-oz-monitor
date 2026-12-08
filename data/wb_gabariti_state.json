@@ -31,9 +31,9 @@
       "pct": 5
     },
     "Dental_100_banan": {
-      "status": "high",
-      "wb_vol": 1.063,
-      "pct": 15
+      "status": "ok",
+      "wb_vol": 0.924,
+      "pct": 0
     },
     "CrioL50": {
       "status": "ok",
@@ -111,9 +111,9 @@
       "pct": 0
     },
     "makeup_50": {
-      "status": "high",
-      "wb_vol": 1.092,
-      "pct": 18
+      "status": "ok",
+      "wb_vol": 0.924,
+      "pct": 0
     },
     "extract_romashka": {
       "status": "ok",
