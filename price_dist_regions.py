@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ежемесячный генератор и публикатор отчёта «Цены покупок по регионам (Ozon + WB)».
+"""Ежемесячный генератор и публикатор дашборда «Цены покупок по регионам (Ozon + WB)».
 
 Собирает закрытый календарный месяц:
 - Ozon: Seller API `/v1/report/postings/create` (FBO + FBS, границы месяца по МСК)
@@ -8,9 +8,11 @@
   (строки `sellerOperName == "Продажа"`, цена `retailAmount` = «Вайлдберриз реализовал Товар (Пр)»,
   регион из `ppvzOfficeName`, только `country == "Россия"`, без фильтра выкупов и битого потолка).
 
-Собирает единый standalone HTML с переключателем Ozon / Wildberries (гистограммы по 25 ₽),
-публикует в Yandex Object Storage (AWS SigV4, public-read) с обязательной перепроверкой
-SHA-256 по публичному URL, и обновляет `docs/automations.json` в `nikooolechka/nikooolechka.github.io`.
+Сохраняет компактный JSON месяца (точные медианы, мин–макс и 25 ₽ бины без потери точности),
+пересобирает единый интерактивный дашборд `ceny-regiony.html` (переключение Ozon/WB, выбор
+любого месяца и режим сравнения нескольких месяцев по регионам с таблицей сдвигов медиан и
+наложенными гистограммами по 25 ₽), публикует в Yandex Object Storage (AWS SigV4, public-read)
+с обязательной перепроверкой SHA-256 по публичному URL и обновляет `docs/automations.json`.
 
 Логи выводятся в stderr; stdout — строго одна JSON-квитанция для n8n и gen_automations.py.
 """
@@ -48,6 +50,7 @@ GITHUB_AUTOMATIONS_PATH = "docs/automations.json"
 DEFAULT_S3_BUCKET = "asfarm-analiz-pc"
 S3_ENDPOINT = "https://storage.yandexcloud.net"
 S3_REGION = "ru-central1"
+DASHBOARD_FILENAME = "ceny-regiony.html"
 BIN_WIDTH = 25
 
 MONTH_NOM = {
@@ -60,11 +63,22 @@ MONTH_GEN = {
     5: "мая", 6: "июня", 7: "июля", 8: "августа",
     9: "сентября", 10: "октября", 11: "ноября", 12: "декабря",
 }
+MONTH_SHORT = {
+    1: "янв", 2: "фев", 3: "мар", 4: "апр",
+    5: "май", 6: "июн", 7: "июл", 8: "авг",
+    9: "сент", 10: "окт", 11: "ноя", 12: "дек",
+}
 
 OZ_FOREIGN_CLUSTERS = {
     "Беларусь", "Астана", "Алматы", "Казахстан",
     "Узбекистан", "Кыргызстан", "Киргизия",
     "Армения", "Грузия", "Таджикистан", "Азербайджан",
+}
+
+WB_LEGACY_REGION_FIX = {
+    "Республика Марий": "Республика Марий Эл",
+    "Республика Северная": "Республика Северная Осетия — Алания",
+    "федеральная территория": "Сириус (ФТ)",
 }
 
 WB_REGION_PATTERNS: list[tuple[str, str | None]] = [
@@ -121,7 +135,6 @@ def month_bounds(year: int, month: int) -> dict[str, Any]:
     last_d = calendar.monthrange(year, month)[1]
     first_date = dt.date(year, month, 1)
     last_date = dt.date(year, month, last_d)
-    # MSK (UTC+3) boundaries converted to UTC ISO-8601 for Ozon API
     start_msk = dt.datetime(year, month, 1, 0, 0, 0, tzinfo=MSK)
     end_msk = dt.datetime(year, month, last_d, 23, 59, 59, tzinfo=MSK)
     start_utc = start_msk.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -132,6 +145,9 @@ def month_bounds(year: int, month: int) -> dict[str, Any]:
         "month": month,
         "ym": ym,
         "label_nom": f"{MONTH_NOM[month]} {year}",
+        "label_cap": f"{MONTH_NOM[month].capitalize()} {year}",
+        "label_short": f"{MONTH_SHORT[month].capitalize()} {year}",
+        "label_short_low": f"{MONTH_SHORT[month]} {year}",
         "label_gen": f"{MONTH_GEN[month]} {year}",
         "first_date": first_date.isoformat(),
         "last_date": last_date.isoformat(),
@@ -155,7 +171,6 @@ def load_config(config_dir: Path) -> dict[str, str]:
                         cfg[k] = str(v)
             except Exception as e:
                 log(f"Предупреждение при чтении {p}: {e}")
-    # Environment variables take precedence
     for k in (
         "OZON_CLIENT_ID", "OZON_API_KEY", "WB_FIN_TOKEN",
         "WB_FIN_TOKEN_SHEET_ID", "WB_FIN_TOKEN_RANGE",
@@ -359,6 +374,30 @@ def _int_median(sorted_prices: list[int]) -> int:
     return int(round((sorted_prices[m - 1] + sorted_prices[m]) / 2))
 
 
+def _bins_from_prices(sorted_prices: list[int], binw: int = BIN_WIDTH) -> list[int]:
+    """Плоский массив [bin_lo_0, cnt_0, bin_lo_1, cnt_1, ...] — экономит ~45% объёма JSON."""
+    cnt: Counter[int] = Counter()
+    for p in sorted_prices:
+        cnt[(p // binw) * binw] += 1
+    out: list[int] = []
+    for k in sorted(cnt.keys()):
+        out.append(k)
+        out.append(cnt[k])
+    return out
+
+
+def _summarize_prices(prices: list[int], binw: int = BIN_WIDTH) -> list[Any]:
+    """Компактный кортеж [n, med, min, max, flat_bins] с точными значениями."""
+    sp = sorted(prices)
+    return [
+        len(sp),
+        _int_median(sp),
+        sp[0] if sp else 0,
+        sp[-1] if sp else 0,
+        _bins_from_prices(sp, binw),
+    ]
+
+
 def build_ozon_dataset(raw: dict[str, Any]) -> dict[str, Any]:
     rows = (raw.get("fbo") or []) + (raw.get("fbs") or [])
     acts = raw.get("acts") or {}
@@ -437,19 +476,19 @@ def build_ozon_dataset(raw: dict[str, Any]) -> dict[str, Any]:
     prods = []
     for art, rmap in prod_regs.items():
         regs_list = []
-        tot_n = 0
+        all_prices: list[int] = []
         for reg, plist in rmap.items():
             plist.sort()
+            all_prices.extend(plist)
             regs_list.append({
                 "r": reg,
                 "n": len(plist),
                 "med": _int_median(plist),
                 "p": plist,
             })
-            tot_n += len(plist)
         regs_list.sort(key=lambda x: (-x["n"], x["r"]))
         best_name = prod_names[art].most_common(1)[0][0] if prod_names[art] else art
-        prods.append({"art": art, "name": best_name, "n": tot_n, "regs": regs_list})
+        prods.append({"art": art, "name": best_name, "n": len(all_prices), "regs": regs_list})
     prods.sort(key=lambda x: (-x["n"], x["art"]))
 
     excl_ordered = dict(sorted(excl.items(), key=lambda kv: -kv[1]))
@@ -482,7 +521,6 @@ def parse_wb_region(office: str | None) -> str:
 
 
 def check_wb_month_closed(bounds: dict[str, Any], wb_fin_tok: str) -> tuple[bool, str, int]:
-    """Проверяет по /sales-reports/list, вышел ли недельный отчёт реализации, покрывающий конец месяца."""
     last_d = dt.date.fromisoformat(bounds["last_date"])
     today = dt.datetime.now(MSK).date()
     check_to = min(today, last_d + dt.timedelta(days=10)).isoformat()
@@ -504,7 +542,6 @@ def check_wb_month_closed(bounds: dict[str, Any], wb_fin_tok: str) -> tuple[bool
     if not r1:
         return False, "", 0
     max_to = max(str(r["dateTo"])[:10] for r in r1)
-    # Count reports intersecting the target month
     intersect = [
         r for r in r1
         if str(r.get("dateFrom", ""))[:10] <= bounds["last_date"]
@@ -543,7 +580,6 @@ def collect_wb_raw(bounds: dict[str, Any], wb_fin_tok: str, cache_file: Path,
         )
         if st == 429:
             retry_s = int(hdrs.get("X-Ratelimit-Retry") or hdrs.get("Retry-After") or 0)
-            # Only wait if short window (<= 75s), never spam on multi-hour cooldown
             if 0 < retry_s <= 75 and page > 1:
                 log(f"WB 429 на стр.{page}, жду {retry_s + 3}с...")
                 time.sleep(retry_s + 3)
@@ -579,11 +615,8 @@ def collect_wb_raw(bounds: dict[str, Any], wb_fin_tok: str, cache_file: Path,
 
 
 def build_wb_dataset(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    # Фильтр отчётов реализации РФ (reportType == 1) + Обоснование для оплаты == Продажа
-    # (reportType == 2 — отдельный отчёт ЕАЭС: Беларусь/Казахстан/Армения/Киргизия, все не РФ)
     all_sales = [r for r in rows if r.get("sellerOperName") == "Продажа"]
     rf_report_sales = [r for r in all_sales if r.get("reportType") == 1]
-    # Если reportType == 1 есть — считаем базой все продажи, исключая все не-РФ с честной разбивкой
     base_sales = all_sales
 
     excl_countries: Counter[str] = Counter()
@@ -660,155 +693,247 @@ def build_wb_dataset(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-# ── HTML RENDERER ────────────────────────────────────────────────────────────
+# ── COMPACT MONTH PACKING (EXACT STATS + 25 ₽ BINS, ~38 KB / MONTH) ─────────
+
+def compact_market_dataset(ds: dict[str, Any], *, footer: str = "", hint: str = "",
+                           region_fix: dict[str, str] | None = None) -> dict[str, Any]:
+    """Сжимает датасет в таблицу имён регионов `rn` + компактные кортежи `[ri, n, med, min, max, flat_bins]`."""
+    binw = int(ds.get("binw") or BIN_WIDTH)
+    rn_list: list[str] = []
+    rn_idx: dict[str, int] = {}
+
+    def get_ri(name: str) -> int:
+        idx = rn_idx.get(name)
+        if idx is None:
+            idx = len(rn_list)
+            rn_idx[name] = idx
+            rn_list.append(name)
+        return idx
+
+    prods_out = []
+    for p in ds.get("prods", []):
+        merged_regs: dict[str, list[int]] = defaultdict(list)
+        all_prices: list[int] = []
+        for rg in p.get("regs", []):
+            rname = rg["r"]
+            if region_fix:
+                rname = region_fix.get(rname, rname)
+            plist = rg.get("p") or []
+            merged_regs[rname].extend(int(x) for x in plist)
+            all_prices.extend(int(x) for x in plist)
+        regs_compact = []
+        for rname, plist in merged_regs.items():
+            s = _summarize_prices(plist, binw)
+            regs_compact.append([get_ri(rname), s[0], s[1], s[2], s[3], s[4]])
+        regs_compact.sort(key=lambda x: (-x[1], rn_list[x[0]]))
+        prods_out.append({
+            "art": p["art"],
+            "name": p["name"],
+            "n": len(all_prices),
+            "all": _summarize_prices(all_prices, binw),
+            "regs": regs_compact,
+        })
+
+    prods_out.sort(key=lambda x: (-x["n"], x["art"]))
+    return {
+        "total": int(ds.get("total") or 0),
+        "kept": int(ds.get("kept") or 0),
+        "excl": ds.get("excl") or {},
+        "binw": binw,
+        "regions_count": len(rn_list),
+        "rn": rn_list,
+        "footer": footer,
+        "hint": hint,
+        "prods": prods_out,
+    }
+
+
+def build_compact_month_record(bounds: dict[str, Any], oz_ds: dict[str, Any], wb_ds: dict[str, Any],
+                               wb_reports_count: int = 0) -> dict[str, Any]:
+    label_nom = bounds["label_nom"]
+    oz_qty_note = (
+        "Количество во всех заказах = 1 шт."
+        if oz_ds.get("max_qty_seen", 1) == 1
+        else "Заказы с количеством >1 шт приведены к цене за 1 шт."
+    )
+    wb_qty_note = (
+        "Количество во всех продажах = 1 шт."
+        if wb_ds.get("max_qty_seen", 1) == 1
+        else "Продажи с количеством >1 шт приведены к цене за 1 шт."
+    )
+    wb_rep_note = f" ({wb_reports_count} еженед. отч.)" if wb_reports_count else ""
+    oz_footer = (
+        f"Источник: Ozon Seller API (заказы FBO+FBS за {label_nom}, границы месяца по МСК). "
+        f"Регион = «Регион доставки». Ширина диапазона 25 ₽. {oz_qty_note}"
+    )
+    wb_footer = (
+        f"Источник: Wildberries Finance API (детализированные отчёты реализации за {label_nom}{wb_rep_note}). "
+        f"Регион = адрес пункта выдачи. Ширина диапазона 25 ₽. {wb_qty_note}"
+    )
+    wb_hint = (
+        f"В отчётах реализации WB за {label_nom} выкупы не удаляются (по правилу владелицы), "
+        f"фильтр «битого потолка» не применяется (чтобы не терять живые промо-продажи), "
+        f"максимальный СПП — {wb_ds.get('max_spp', 0)}%. Исключены только зарубежные доставки (не Россия)."
+    )
+    return {
+        "ym": bounds["ym"],
+        "label": bounds["label_nom"],
+        "label_cap": bounds["label_cap"],
+        "label_short": bounds["label_short"],
+        "label_gen": bounds["label_gen"],
+        "binw": BIN_WIDTH,
+        "oz": compact_market_dataset(oz_ds, footer=oz_footer, hint=""),
+        "wb": compact_market_dataset(wb_ds, footer=wb_footer, hint=wb_hint),
+    }
+
+
+def extract_month_from_legacy_html(html_path: Path, ym: str) -> dict[str, Any]:
+    """Импортирует исторический standalone HTML (напр. ceny-regiony-sentyabr.html) в компактный JSON месяца."""
+    txt = html_path.read_text(encoding="utf-8")
+    m_oz = re.search(r"oz:\{data:(\{.*?\}),eyebrow:", txt)
+    m_wb = re.search(r"wb:\{data:(\{.*?\}),eyebrow:", txt)
+    if not m_oz or not m_wb:
+        raise ValueError(f"Не найдены данные oz/wb в {html_path}")
+    oz_raw = json.loads(m_oz.group(1))
+    wb_raw = json.loads(m_wb.group(1))
+    y, mo = parse_ym(ym)
+    b = month_bounds(y, mo)
+    oz_footer = f"Источник: orders.csv (выгрузка заказов Ozon за {b['label_nom']}). Регион = «Регион доставки». Ширина диапазона 25 ₽."
+    wb_footer = f"Источник: 5 еженедельных детализированных отчётов реализации Wildberries за {b['label_nom']}. Регион = адрес пункта выдачи. Ширина диапазона 25 ₽."
+    wb_hint = (
+        f"В отчётах WB за {b['label_nom']} нет промокодов блогеров, нет аномального СПП выше 70% "
+        f"(максимум 43%) и выкупы не удаляются — исключены только зарубежные доставки (не Россия)."
+    )
+    return {
+        "ym": b["ym"],
+        "label": b["label_nom"],
+        "label_cap": b["label_cap"],
+        "label_short": b["label_short"],
+        "label_gen": b["label_gen"],
+        "binw": BIN_WIDTH,
+        "oz": compact_market_dataset(oz_raw, footer=oz_footer, hint=""),
+        "wb": compact_market_dataset(wb_raw, footer=wb_footer, hint=wb_hint, region_fix=WB_LEGACY_REGION_FIX),
+    }
+
+
+# ── UNIFIED MULTI-MONTH DASHBOARD RENDERER ───────────────────────────────────
 
 def _fmt_num(n: int) -> str:
     return f"{n:,}"
 
 
-def _build_excl_html(excl: dict[str, int], summary_prefix: str, hint: str = "") -> str:
-    tot = sum(excl.values())
-    if not tot:
-        return (
-            f'<details class="excl"><summary>{summary_prefix} — <b>0</b> строк</summary>'
-            f'{f"<p class=hint>{html.escape(hint)}</p>" if hint else ""}</details>'
-        )
-    rows_html = "".join(
-        f'<tr><td>{html.escape(k)}</td><td class="num">{v}</td></tr>'
-        for k, v in excl.items()
-    )
-    hint_html = f'\n<p class="hint">{html.escape(hint)}</p>' if hint else ""
-    return (
-        f'<details class="excl"><summary>{summary_prefix} — <b>{_fmt_num(tot)}</b> строк</summary>\n'
-        f"<table><tbody>{rows_html}</tbody></table>{hint_html}\n</details>"
-    )
-
-
 def _safe_json_for_script(obj: Any) -> str:
-    # Escape </ to prevent breaking out of <script>
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
 
-def _js_template_escape(s: str) -> str:
-    return s.replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${")
-
-
-def render_html(bounds: dict[str, Any], oz: dict[str, Any], wb: dict[str, Any],
-                wb_reports_count: int = 0) -> str:
-    label_nom = bounds["label_nom"]
-    label_gen = bounds["label_gen"]
-    oz_excl_sum = sum(oz["excl"].values())
-    wb_excl_sum = sum(wb["excl"].values())
-
-    oz_data = {
-        "total": oz["total"], "kept": oz["kept"], "excl": oz["excl"],
-        "binw": oz["binw"], "prods": oz["prods"],
-    }
-    wb_data = {
-        "total": wb["total"], "kept": wb["kept"], "excl": wb["excl"],
-        "binw": wb["binw"], "prods": wb["prods"],
-    }
-
-    oz_meta = (
-        f'<div class="m"><span class="mk">Всего строк</span><span class="mv">{_fmt_num(oz["total"])}</span></div>\n'
-        f'<div class="m"><span class="mk">В анализе</span><span class="mv">{_fmt_num(oz["kept"])}</span></div>\n'
-        f'<div class="m"><span class="mk">Отфильтровано</span><span class="mv">{_fmt_num(oz_excl_sum)}</span></div>\n'
-        f'<div class="m"><span class="mk">Товаров</span><span class="mv">{len(oz["prods"])}</span></div>\n'
-        f'<div class="m"><span class="mk">Регионов</span><span class="mv">{oz["regions_count"]}</span></div>'
+def render_unified_dashboard_html(months: list[dict[str, Any]]) -> str:
+    """Рендерит единый интерактивный дашборд: выбор любого месяца + сравнение нескольких месяцев."""
+    ordered = sorted(months, key=lambda x: x["ym"])
+    if not ordered:
+        raise ValueError("Нет ни одного месяца для сборки дашборда")
+    span_label = (
+        ordered[0]["label"]
+        if len(ordered) == 1
+        else f"{ordered[0]['label_short']} – {ordered[-1]['label_short']}"
     )
-    wb_meta = (
-        f'<div class="m"><span class="mk">Всего продаж</span><span class="mv">{_fmt_num(wb["total"])}</span></div>\n'
-        f'<div class="m"><span class="mk">В анализе</span><span class="mv">{_fmt_num(wb["kept"])}</span></div>\n'
-        f'<div class="m"><span class="mk">Отфильтровано</span><span class="mv">{_fmt_num(wb_excl_sum)}</span></div>\n'
-        f'<div class="m"><span class="mk">Товаров</span><span class="mv">{len(wb["prods"])}</span></div>\n'
-        f'<div class="m"><span class="mk">Регионов</span><span class="mv">{wb["regions_count"]}</span></div>'
-    )
-
-    oz_excl_html = _build_excl_html(oz["excl"], "Что исключено (как просила)")
-    wb_hint = (
-        f"В отчётах реализации WB за {label_nom} выкупы не удаляются (по правилу владелицы), "
-        f"фильтр «битого потолка» не применяется (чтобы не терять живые промо-продажи), "
-        f"максимальный СПП — {wb.get('max_spp', 0)}%. Исключены только зарубежные доставки (не Россия)."
-    )
-    wb_excl_html = _build_excl_html(wb["excl"], "Что исключено", hint=wb_hint)
-
-    oz_eyebrow = f"Ozon · АС-Фарм · {label_nom}"
-    oz_lede = (
-        f"Отчёт за все числа {label_gen}. Цена = «Оплачено покупателем» "
-        f"(итог со скидкой постоянного покупателя). Выбери товар — увидишь, по каким ценам покупают "
-        f"в каждом регионе, в диапазонах по 25&#8202;₽. Доля — процент заказов товара в этом регионе, попавших в диапазон."
-    )
-    oz_qty_note = "Количество во всех заказах = 1 шт." if oz.get("max_qty_seen", 1) == 1 else "Заказы с количеством >1 шт приведены к цене за 1 шт."
-    oz_footer = (
-        f"Источник: Ozon Seller API (заказы FBO+FBS за {label_nom}, границы месяца по МСК). "
-        f"Регион = «Регион доставки». Ширина диапазона 25&#8202;₽. {oz_qty_note}"
-    )
-
-    wb_eyebrow = f"Wildberries · АС-Фарм · {label_nom}"
-    wb_rep_note = f" ({wb_reports_count} еженед. отч. реализации WB)" if wb_reports_count else " (еженедельные детализированные отчёты реализации WB)"
-    wb_lede = (
-        f"Отчёт за все числа {label_gen}{wb_rep_note}. "
-        f"Цена = «Вайлдберриз реализовал Товар» — итоговая цена, которую заплатил покупатель "
-        f"с учётом скидки постоянного покупателя (СПП). Выбери товар — увидишь, по каким ценам покупают "
-        f"в каждом регионе, в диапазонах по 25&#8202;₽. Доля — процент продаж товара в этом регионе, "
-        f"попавших в диапазон. Регион — из адреса пункта выдачи."
-    )
-    wb_qty_note = "Количество во всех продажах = 1 шт." if wb.get("max_qty_seen", 1) == 1 else "Продажи с количеством >1 шт приведены к цене за 1 шт."
-    wb_footer = (
-        f"Источник: Wildberries Finance API (детализированные отчёты реализации за {label_nom}). "
-        f"Регион = адрес пункта выдачи. Ширина диапазона 25&#8202;₽. {wb_qty_note}"
-    )
+    payload_json = _safe_json_for_script(ordered)
 
     return f"""<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>АС-Фарм · цены покупок по регионам — {html.escape(label_nom)} (Ozon + WB)</title>
+<title>АС-Фарм · цены покупок по регионам ({html.escape(span_label)} · Ozon + WB)</title>
 <style>
 :root{{
   --bg:#eef1f4; --panel:#fff; --ink:#1a2630; --muted:#5e727f; --line:#d6dde3;
   --accent:#0e8f86; --peak:#e0922b; --track:#e4e9ed; --chip:#f3f6f8;
+  --up:#0f8a5f; --up-bg:rgba(15,138,95,.12);
+  --dn:#c93d5a; --dn-bg:rgba(201,61,90,.12);
+  --flat:#5e727f; --flat-bg:rgba(94,114,127,.12);
 }}
 @media (prefers-color-scheme:dark){{:root{{
   --bg:#0f161b; --panel:#182028; --ink:#e6edf1; --muted:#8ba0ac; --line:#2a353e;
-  --accent:#2fb9ad; --peak:#e8a84a; --track:#222c34; --chip:#202a32;}}}}
-:root[data-theme="light"]{{--bg:#eef1f4;--panel:#fff;--ink:#1a2630;--muted:#5e727f;--line:#d6dde3;--accent:#0e8f86;--peak:#e0922b;--track:#e4e9ed;--chip:#f3f6f8;}}
-:root[data-theme="dark"]{{--bg:#0f161b;--panel:#182028;--ink:#e6edf1;--muted:#8ba0ac;--line:#2a353e;--accent:#2fb9ad;--peak:#e8a84a;--track:#222c34;--chip:#202a32;}}
+  --accent:#2fb9ad; --peak:#e8a84a; --track:#222c34; --chip:#202a32;
+  --up:#36d19a; --up-bg:rgba(54,209,154,.16);
+  --dn:#ff6b86; --dn-bg:rgba(255,107,134,.16);
+  --flat:#95aab6; --flat-bg:rgba(149,170,182,.14);
+}}}}
 *{{box-sizing:border-box}}
 body{{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.5;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}}
-.wrap{{max-width:1160px;margin:0 auto;padding:40px 24px 64px}}
-.eyebrow{{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);font-weight:600;margin:0 0 8px}}
-h1{{font-size:27px;margin:0 0 6px;letter-spacing:-.01em;text-wrap:balance;font-weight:650}}
-.lede{{color:var(--muted);margin:0;max-width:66ch;font-size:15px}}
-.meta{{display:flex;flex-wrap:wrap;gap:10px 28px;margin:22px 0 0;padding:16px 20px;background:var(--panel);border:1px solid var(--line);border-radius:12px}}
+.wrap{{max-width:1200px;margin:0 auto;padding:34px 22px 68px}}
+.topbar{{display:flex;flex-wrap:wrap;gap:12px 18px;align-items:center;justify-content:space-between;margin:0 0 14px}}
+.seg{{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel)}}
+.seg button{{appearance:none;border:0;background:transparent;color:var(--ink);font:inherit;font-size:13.5px;font-weight:600;padding:8px 16px;cursor:pointer;opacity:.62;transition:.15s}}
+.seg button:hover{{opacity:.9}}
+.seg button.on{{background:var(--accent);color:#fff;opacity:1}}
+.monthbar{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 18px;padding:12px 16px;background:var(--panel);border:1px solid var(--line);border-radius:12px}}
+.monthbar .mlbl{{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:600;margin-right:4px}}
+.mpill{{appearance:none;border:1px solid var(--line);background:var(--chip);color:var(--ink);font:inherit;font-size:13px;font-weight:600;padding:6px 13px;border-radius:999px;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:.15s}}
+.mpill:hover{{border-color:var(--accent)}}
+.mpill.on{{background:var(--accent);border-color:var(--accent);color:#fff}}
+.mpill.cmp-on{{background:var(--panel);border-width:2px;color:var(--ink)}}
+.mdot{{width:9px;height:9px;border-radius:50%;display:inline-block;flex-shrink:0}}
+.mquick{{margin-left:auto;display:inline-flex;gap:6px;flex-wrap:wrap}}
+.mquick button{{appearance:none;border:1px dashed var(--line);background:transparent;color:var(--muted);font:inherit;font-size:12px;font-weight:600;padding:5px 10px;border-radius:8px;cursor:pointer}}
+.mquick button:hover{{border-color:var(--accent);color:var(--ink)}}
+.eyebrow{{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);font-weight:600;margin:0 0 6px}}
+h1{{font-size:26px;margin:0 0 6px;letter-spacing:-.01em;text-wrap:balance;font-weight:650}}
+.lede{{color:var(--muted);margin:0;max-width:74ch;font-size:14.5px}}
+.meta{{display:flex;flex-wrap:wrap;gap:10px 28px;margin:18px 0 0;padding:15px 20px;background:var(--panel);border:1px solid var(--line);border-radius:12px}}
 .meta .m{{display:flex;flex-direction:column;gap:2px}}
 .meta .mk{{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}}
 .meta .mv{{font-size:20px;font-weight:650}}
+.cmp-meta{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:18px 0 0}}
+.cm-card{{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:12px;padding:12px 16px}}
+.cm-card .cm-h{{display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:700;margin-bottom:6px}}
+.cm-card .cm-med{{font-size:21px;font-weight:700;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}}
+.cm-card .cm-sub{{font-size:12px;color:var(--muted);margin-top:4px}}
+.delta{{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 7px;border-radius:6px;white-space:nowrap}}
+.delta.up{{color:var(--up);background:var(--up-bg)}}
+.delta.dn{{color:var(--dn);background:var(--dn-bg)}}
+.delta.flat{{color:var(--flat);background:var(--flat-bg)}}
 details.excl{{margin:14px 0 0;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:0 20px}}
-details.excl summary{{cursor:pointer;padding:14px 0;font-size:13.5px;color:var(--muted);font-weight:500}}
+details.excl summary{{cursor:pointer;padding:13px 0;font-size:13.5px;color:var(--muted);font-weight:500}}
 details.excl summary b{{color:var(--ink)}}
 details.excl table{{width:100%;border-collapse:collapse;margin:0 0 12px;font-size:13.5px}}
 details.excl td{{padding:6px 0;border-top:1px solid var(--line)}}
 details.excl td.num{{text-align:right;font-weight:600}}
 details.excl .hint{{font-size:12.5px;color:var(--muted);margin:0 0 14px}}
-.controls{{position:sticky;top:0;z-index:5;margin:24px 0 0;padding:16px 20px;background:var(--panel);border:1px solid var(--line);border-radius:12px;display:flex;flex-wrap:wrap;gap:18px 26px;align-items:flex-end;box-shadow:0 2px 10px rgba(0,0,0,.04)}}
-.ctl{{display:flex;flex-direction:column;gap:5px}}
+.controls{{position:sticky;top:0;z-index:5;margin:20px 0 0;padding:14px 18px;background:var(--panel);border:1px solid var(--line);border-radius:12px;display:flex;flex-wrap:wrap;gap:14px 20px;align-items:flex-end;box-shadow:0 2px 10px rgba(0,0,0,.05)}}
+.ctl{{display:flex;flex-direction:column;gap:4px}}
 .ctl label{{font-size:11px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);font-weight:600}}
-.ctl select{{font:inherit;font-size:14px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--chip);color:var(--ink);min-width:220px}}
-.pname{{font-size:13px;color:var(--muted);align-self:center;max-width:40ch}}
-.summary{{margin:22px 2px 6px;font-size:14px;color:var(--muted)}}
+.ctl select,.ctl input{{font:inherit;font-size:13.5px;padding:7px 11px;border:1px solid var(--line);border-radius:8px;background:var(--chip);color:var(--ink)}}
+.ctl select{{min-width:200px}}
+.ctl input{{min-width:170px}}
+.pname{{font-size:13px;color:var(--muted);align-self:center;max-width:44ch}}
+.summary{{margin:20px 2px 6px;font-size:14px;color:var(--muted)}}
 .summary b{{color:var(--ink)}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:16px;margin-top:10px}}
-.card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px 14px;display:flex;flex-direction:column}}
+.cmp-table-wrap{{margin:14px 0 18px;background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}}
+.cmp-table-wrap summary{{cursor:pointer;padding:12px 18px;font-size:13.5px;font-weight:600;color:var(--ink);user-select:none}}
+.cmp-table-scroll{{overflow-x:auto;max-height:400px;overflow-y:auto;border-top:1px solid var(--line)}}
+table.cmpt{{width:100%;border-collapse:collapse;font-size:13px}}
+table.cmpt th{{position:sticky;top:0;background:var(--chip);text-align:left;padding:9px 14px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line);white-space:nowrap}}
+table.cmpt th.num,table.cmpt td.num{{text-align:right}}
+table.cmpt td{{padding:8px 14px;border-bottom:1px solid var(--line);white-space:nowrap}}
+table.cmpt tbody tr{{cursor:pointer;transition:background .1s}}
+table.cmpt tbody tr:hover{{background:var(--chip)}}
+table.cmpt tbody tr.allrow{{font-weight:700;background:var(--chip)}}
+table.cmpt .subn{{font-size:11px;color:var(--muted);margin-left:4px;font-weight:400}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(350px,1fr));gap:16px;margin-top:10px}}
+.card{{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px 14px;display:flex;flex-direction:column;scroll-margin-top:96px}}
 .card.all{{border-color:var(--accent);border-width:1.5px}}
 .card header{{margin-bottom:10px;display:flex;justify-content:space-between;align-items:baseline;gap:10px}}
 .card h3{{margin:0;font-size:15px;font-weight:650;letter-spacing:-.005em}}
 .card .cn{{font-size:12px;color:var(--muted);white-space:nowrap}}
-.stats{{display:flex;gap:18px;margin:0 0 12px;padding:9px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}}
+.stats{{display:flex;gap:18px;margin:0 0 12px;padding:9px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);flex-wrap:wrap}}
 .stat{{display:flex;flex-direction:column;gap:1px}}
 .stat .k{{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}}
 .stat .v{{font-size:15px;font-weight:650}}
+.cstats{{display:flex;flex-wrap:wrap;gap:6px 12px;margin:0 0 12px;padding:9px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}}
+.cstat{{display:flex;align-items:center;gap:6px;font-size:12.5px}}
+.cstat .cv{{font-weight:700}}
+.cstat .cn2{{color:var(--muted);font-size:11.5px}}
 .hist{{display:flex;flex-direction:column;gap:3px}}
 .row{{display:grid;grid-template-columns:76px 1fr auto;align-items:center;gap:8px;font-size:11.5px}}
 .row .rng{{color:var(--muted);text-align:right;white-space:nowrap}}
@@ -817,103 +942,489 @@ details.excl .hint{{font-size:12.5px;color:var(--muted);margin:0 0 14px}}
 .row.peak .fill{{background:var(--peak)}}
 .row.peak .rng{{color:var(--ink);font-weight:600}}
 .row .val{{color:var(--muted);white-space:nowrap;min-width:62px;text-align:right}}
+.crow{{display:grid;grid-template-columns:72px 1fr auto;align-items:center;gap:8px;font-size:11px;padding:2px 0}}
+.crow .rng{{color:var(--muted);text-align:right;white-space:nowrap}}
+.crow .bars{{display:flex;flex-direction:column;gap:2px}}
+.crow .btrack{{height:7px;background:var(--track);border-radius:3px;overflow:hidden}}
+.crow .bfill{{display:block;height:100%;border-radius:3px}}
+.crow .cvals{{display:flex;gap:5px;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:10.5px}}
+.crow .cvals span{{font-weight:600}}
 .rest{{margin-top:14px;font-size:13px;color:var(--muted);padding:12px 2px 0;border-top:1px dashed var(--line)}}
 footer{{margin-top:36px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);padding-top:16px}}
-.mkt{{display:inline-flex;gap:0;border:1px solid var(--line,#2a3550);border-radius:10px;overflow:hidden;margin:0 0 14px}}
-.mkt button{{appearance:none;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;padding:9px 20px;cursor:pointer;opacity:.6}}
-.mkt button.on{{background:var(--accent,#3b82f6);color:#fff;opacity:1}}
+.hint-banner{{margin:14px 0 0;padding:10px 14px;border-radius:10px;background:var(--chip);border:1px solid var(--line);font-size:13px;color:var(--muted)}}
+@media(max-width:640px){{.wrap{{padding:20px 14px 48px}}.grid{{grid-template-columns:minmax(0,1fr)}}.ctl select,.ctl input{{min-width:140px;width:100%}}.mquick{{margin-left:0}}}}
 </style>
 </head>
 <body>
 <div class="wrap">
-<div class="mkt" id="mkt">
-  <button data-m="oz" class="on">Ozon</button>
-  <button data-m="wb">Wildberries</button>
+<div class="topbar">
+  <div class="seg" id="mkt">
+    <button data-m="oz" class="on">Ozon</button>
+    <button data-m="wb">Wildberries</button>
+  </div>
+  <div class="seg" id="mode">
+    <button data-mode="single" class="on">Один месяц</button>
+    <button data-mode="compare">Сравнить месяцы</button>
+  </div>
 </div>
+
+<div class="monthbar" id="monthbar"></div>
+
 <p class="eyebrow" id="eyebrow"></p>
 <h1>Цены покупок по регионам — распределение заказов</h1>
 <p class="lede" id="lede"></p>
-<div class="meta" id="meta"></div>
+<div id="metabox"></div>
 <div id="exclbox"></div>
+
 <div class="controls">
-<div class="ctl"><label for="prod">Товар</label><select id="prod"></select></div>
-<div class="ctl"><label for="minn">Регионы с заказами от</label><select id="minn">
-<option value="1">1 (все регионы)</option><option value="5">5</option>
-<option value="10">10</option><option value="20" selected>20</option>
-<option value="30">30</option><option value="50">50</option></select></div>
-<div class="pname" id="pname"></div>
+  <div class="ctl"><label for="prod">Товар</label><select id="prod"></select></div>
+  <div class="ctl"><label for="minn">Регионы с заказами от</label><select id="minn">
+    <option value="1">1 (все регионы)</option><option value="5">5</option>
+    <option value="10">10</option><option value="20" selected>20</option>
+    <option value="30">30</option><option value="50">50</option>
+  </select></div>
+  <div class="ctl" id="sortwrap" style="display:none"><label for="sortby">Сортировка регионов</label><select id="sortby">
+    <option value="orders">По числу заказов</option>
+    <option value="up">По росту медианы ↑</option>
+    <option value="dn">По падению медианы ↓</option>
+    <option value="abs">По наибольшему сдвигу Δ</option>
+  </select></div>
+  <div class="ctl"><label for="regq">Поиск региона</label><input id="regq" type="search" placeholder="Например: Москва"></div>
+  <div class="pname" id="pname"></div>
 </div>
+
 <div class="summary" id="summary"></div>
+<div id="cmptable"></div>
 <div class="grid" id="grid"></div>
 <div class="rest" id="rest"></div>
 <footer id="footer"></footer>
 </div>
+
 <script>
-const M={{oz:{{data:{_safe_json_for_script(oz_data)},eyebrow:`{_js_template_escape(oz_eyebrow)}`,lede:`{_js_template_escape(oz_lede)}`,meta:`{_js_template_escape(oz_meta)}`,excl:`{_js_template_escape(oz_excl_html)}`,footer:`{_js_template_escape(oz_footer)}`}},wb:{{data:{_safe_json_for_script(wb_data)},eyebrow:`{_js_template_escape(wb_eyebrow)}`,lede:`{_js_template_escape(wb_lede)}`,meta:`{_js_template_escape(wb_meta)}`,excl:`{_js_template_escape(wb_excl_html)}`,footer:`{_js_template_escape(wb_footer)}`}}}};
-let CUR='oz', DATA=M.oz.data, W=DATA.binw;
-const prodSel=document.getElementById('prod'), minSel=document.getElementById('minn');
-function esc(s){{return String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]));}}
-function med(a){{const b=[...a].sort((x,y)=>x-y);const m=b.length>>1;return b.length%2?b[m]:Math.round((b[m-1]+b[m])/2);}}
-function bins(prices){{
-  const b={{}};let lo=Infinity,hi=-Infinity;
-  prices.forEach(p=>{{const k=Math.floor(p/W)*W;b[k]=(b[k]||0)+1;if(k<lo)lo=k;if(k>hi)hi=k;}});
-  const n=prices.length,ser=[];let pkk=lo,pkc=-1;
-  for(let k=lo;k<=hi;k+=W){{const c=b[k]||0;ser.push({{lo:k,hi:k+W-1,c,pct:n?c/n*100:0}});if(c>pkc){{pkc=c;pkk=k;}}}}
-  return {{ser,pk:pkk,maxpct:Math.max(...ser.map(s=>s.pct),1)}};
+const MONTHS={payload_json};
+// Распаковка компактного формата [n,med,min,max,flatBins] и таблицы имён регионов rn в памяти браузера
+function unpackStat(a){{
+  if(!Array.isArray(a))return a;
+  const b=[];const fb=a[4]||[];
+  for(let i=0;i<fb.length;i+=2) b.push([fb[i],fb[i+1]]);
+  return {{n:a[0],med:a[1],min:a[2],max:a[3],b}};
 }}
-function histHTML(prices){{
-  const {{ser,pk,maxpct}}=bins(prices);
+MONTHS.forEach(m=>{{
+  ['oz','wb'].forEach(k=>{{
+    const ds=m[k]; const rn=ds.rn||[];
+    ds.prods.forEach(p=>{{
+      p.all=unpackStat(p.all);
+      p.regs=p.regs.map(rg=>Array.isArray(rg)?{{r:rn[rg[0]]||'(не указан)',...unpackStat(rg.slice(1))}}:rg);
+    }});
+  }});
+}});
+const PALETTE=['#0e8f86','#e0922b','#5b6ef5','#d94878','#18a957','#8b5cf6','#0284c7','#c2410c'];
+
+let CUR_MKT='oz';
+let MODE='single'; // 'single' | 'compare'
+let SINGLE_YM=MONTHS[MONTHS.length-1].ym;
+let CMP_YMS=MONTHS.slice(-Math.min(3,MONTHS.length)).map(x=>x.ym);
+let CUR_ART='';
+
+const prodSel=document.getElementById('prod');
+const minSel=document.getElementById('minn');
+const sortSel=document.getElementById('sortby');
+const regQ=document.getElementById('regq');
+
+function esc(s){{return String(s||'').replace(/[&<>"]/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}}[c]));}}
+function fmtN(n){{return Number(n||0).toLocaleString('ru-RU');}}
+function monthByYm(ym){{return MONTHS.find(x=>x.ym===ym)||MONTHS[MONTHS.length-1];}}
+function colorForIdx(i){{return PALETTE[i%PALETTE.length];}}
+
+function readHash(){{
+  const h=(location.hash||'').replace(/^#/,'');
+  if(!h)return;
+  const p=new URLSearchParams(h);
+  if(p.get('m')==='wb'||p.get('m')==='oz') CUR_MKT=p.get('m');
+  if(p.get('art')) CUR_ART=p.get('art');
+  if(p.get('cmp')){{
+    const list=p.get('cmp').split(',').filter(y=>MONTHS.some(x=>x.ym===y));
+    if(list.length){{ MODE='compare'; CMP_YMS=[...new Set(list)].sort(); }}
+  }}else if(p.get('ym')&&MONTHS.some(x=>x.ym===p.get('ym'))){{
+    MODE='single'; SINGLE_YM=p.get('ym');
+  }}
+}}
+
+function writeHash(){{
+  const p=new URLSearchParams();
+  p.set('m',CUR_MKT);
+  if(MODE==='compare') p.set('cmp',CMP_YMS.join(','));
+  else p.set('ym',SINGLE_YM);
+  if(CUR_ART) p.set('art',CUR_ART);
+  const nh='#'+p.toString();
+  if(location.hash!==nh) history.replaceState(null,'',nh);
+}}
+
+function renderMonthBar(){{
+  const bar=document.getElementById('monthbar');
+  const lbl=MODE==='single'?'Месяц:':'Сравнить (отметь 2+):';
+  let h=`<span class="mlbl">${{lbl}}</span>`;
+  MONTHS.forEach(m=>{{
+    if(MODE==='single'){{
+      const on=m.ym===SINGLE_YM?' on':'';
+      h+=`<button class="mpill${{on}}" data-ym="${{m.ym}}">${{esc(m.label_cap)}}</button>`;
+    }}else{{
+      const idx=CMP_YMS.indexOf(m.ym);
+      const col=idx>=0?colorForIdx(idx):'transparent';
+      const cls=idx>=0?' cmp-on':'';
+      const st=idx>=0?` style="border-color:${{col}}"` : '';
+      const dot=idx>=0?`<span class="mdot" style="background:${{col}}"></span>`:`<span class="mdot" style="background:var(--line)"></span>`;
+      h+=`<button class="mpill${{cls}}" data-ym="${{m.ym}}"${{st}}>${{dot}}${{esc(m.label_cap)}}</button>`;
+    }}
+  }});
+  if(MODE==='compare'){{
+    h+=`<span class="mquick">`+
+      `<button data-q="all">Все (${{MONTHS.length}})</button>`+
+      (MONTHS.length>=2?`<button data-q="last2">Последние 2</button>`:'')+
+      (MONTHS.length>=3?`<button data-q="last3">Последние 3</button>`:'')+
+      `</span>`;
+  }}
+  bar.innerHTML=h;
+  bar.querySelectorAll('.mpill').forEach(b=>b.addEventListener('click',()=>{{
+    const ym=b.dataset.ym;
+    if(MODE==='single'){{
+      SINGLE_YM=ym;
+    }}else{{
+      if(CMP_YMS.includes(ym)){{
+        if(CMP_YMS.length>1) CMP_YMS=CMP_YMS.filter(x=>x!==ym);
+      }}else{{
+        CMP_YMS=[...CMP_YMS,ym].sort();
+      }}
+    }}
+    updateAll();
+  }}));
+  bar.querySelectorAll('.mquick button').forEach(b=>b.addEventListener('click',()=>{{
+    const q=b.dataset.q;
+    if(q==='all') CMP_YMS=MONTHS.map(x=>x.ym);
+    else if(q==='last2') CMP_YMS=MONTHS.slice(-2).map(x=>x.ym);
+    else if(q==='last3') CMP_YMS=MONTHS.slice(-3).map(x=>x.ym);
+    updateAll();
+  }}));
+}}
+
+function fillProds(){{
+  const prev=CUR_ART||prodSel.value;
+  prodSel.innerHTML='';
+  if(MODE==='single'){{
+    const ds=monthByYm(SINGLE_YM)[CUR_MKT];
+    ds.prods.forEach(p=>{{
+      const o=document.createElement('option');
+      o.value=p.art;
+      o.textContent=`${{p.art}} — ${{fmtN(p.n)}} зак.`;
+      prodSel.appendChild(o);
+    }});
+    if(prev&&ds.prods.some(p=>p.art===prev)) prodSel.value=prev;
+    else if(ds.prods.length) prodSel.value=ds.prods[0].art;
+  }}else{{
+    const agg=new Map();
+    CMP_YMS.forEach(ym=>{{
+      const ds=monthByYm(ym)[CUR_MKT];
+      ds.prods.forEach(p=>{{
+        const cur=agg.get(p.art)||{{art:p.art,name:p.name,n:0,mc:0}};
+        cur.n+=p.n; cur.mc+=1; cur.name=p.name||cur.name;
+        agg.set(p.art,cur);
+      }});
+    }});
+    const list=[...agg.values()].sort((a,b)=>b.n-a.n||a.art.localeCompare(b.art));
+    list.forEach(p=>{{
+      const o=document.createElement('option');
+      o.value=p.art;
+      const tag=p.mc<CMP_YMS.length?` (${{p.mc}} из ${{CMP_YMS.length}} мес.)`:'';
+      o.textContent=`${{p.art}} — ${{fmtN(p.n)}} зак.${{tag}}`;
+      prodSel.appendChild(o);
+    }});
+    if(prev&&agg.has(prev)) prodSel.value=prev;
+    else if(list.length) prodSel.value=list[0].art;
+  }}
+  CUR_ART=prodSel.value||'';
+}}
+
+function exclHTML(ds,isWb){{
+  const entries=Object.entries(ds.excl||{{}});
+  const tot=entries.reduce((s,[,v])=>s+v,0);
+  const title=isWb?'Что исключено':'Что исключено (как просила)';
+  const rows=entries.map(([k,v])=>`<tr><td>${{esc(k)}}</td><td class="num">${{fmtN(v)}}</td></tr>`).join('');
+  const hint=ds.hint?`<p class="hint">${{esc(ds.hint)}}</p>`:'';
+  return `<details class="excl"><summary>${{title}} — <b>${{fmtN(tot)}}</b> строк</summary>`+
+    (rows?`<table><tbody>${{rows}}</tbody></table>`:'')+`${{hint}}</details>`;
+}}
+
+function singleHistHTML(stat,W){{
+  const bmap=new Map(stat.b||[]);
+  if(!bmap.size)return '';
+  const keys=[...bmap.keys()];
+  const lo=Math.min(...keys), hi=Math.max(...keys);
+  const n=stat.n||0;
+  let ser=[], pkk=lo, pkc=-1, maxpct=1;
+  for(let k=lo;k<=hi;k+=W){{
+    const c=bmap.get(k)||0;
+    const pct=n?c/n*100:0;
+    ser.push({{lo:k,hi:k+W-1,c,pct}});
+    if(c>pkc){{pkc=c;pkk=k;}}
+    if(pct>maxpct) maxpct=pct;
+  }}
   return ser.map(s=>{{
     if(s.c===0)return `<div class="row" style="opacity:.45"><span class="rng">${{s.lo}}–${{s.hi}}</span><span class="track"></span><span class="val"></span></div>`;
     const w=(s.pct/maxpct*100).toFixed(1);
-    const peak=s.lo===pk?' peak':'';
+    const peak=s.lo===pkk?' peak':'';
     return `<div class="row${{peak}}"><span class="rng">${{s.lo}}–${{s.hi}}</span><span class="track"><span class="fill" style="width:${{w}}%"></span></span><span class="val">${{s.pct.toFixed(1)}}% · ${{s.c}}</span></div>`;
   }}).join('');
 }}
-function card(title,cls,n,prices){{
-  return `<article class="card ${{cls}}"><header><h3>${{esc(title)}}</h3><span class="cn">${{n}} зак.</span></header>`+
-    `<div class="stats"><div class="stat"><span class="k">медиана</span><span class="v">${{med(prices)}}&#8202;₽</span></div>`+
-    `<div class="stat"><span class="k">мин–макс</span><span class="v">${{Math.min(...prices)}}–${{Math.max(...prices)}}</span></div></div>`+
-    `<div class="hist">${{histHTML(prices)}}</div></article>`;
+
+function singleCard(title,cls,stat,W){{
+  return `<article class="card ${{cls}}"><header><h3>${{esc(title)}}</h3><span class="cn">${{fmtN(stat.n)}} зак.</span></header>`+
+    `<div class="stats"><div class="stat"><span class="k">медиана</span><span class="v">${{stat.med}}&#8202;₽</span></div>`+
+    `<div class="stat"><span class="k">мин–макс</span><span class="v">${{stat.min}}–${{stat.max}}</span></div></div>`+
+    `<div class="hist">${{singleHistHTML(stat,W)}}</div></article>`;
 }}
-function render(){{
-  if(!DATA.prods.length){{
+
+function deltaBadge(firstMed,lastMed){{
+  if(firstMed==null||lastMed==null) return '';
+  const d=lastMed-firstMed;
+  const pct=firstMed?(d/firstMed*100):0;
+  const cls=d>0?'up':(d<0?'dn':'flat');
+  const sign=d>0?'+':(d<0?'−':'');
+  const absd=Math.abs(d);
+  const pstr=d===0?'0%':`${{d>0?'+':'−'}}${{Math.abs(pct).toFixed(1)}}%`;
+  return `<span class="delta ${{cls}}">${{sign}}${{absd}}&#8202;₽ (${{pstr}})</span>`;
+}}
+
+function cmpHistHTML(statsByMonth,W){{
+  let lo=Infinity, hi=-Infinity, maxpct=1;
+  const maps=statsByMonth.map(st=>{{
+    const m=new Map();
+    if(st&&st.b){{
+      st.b.forEach(([k,c])=>{{
+        m.set(k,c);
+        if(k<lo)lo=k;
+        if(k>hi)hi=k;
+        const pct=st.n?c/st.n*100:0;
+        if(pct>maxpct)maxpct=pct;
+      }});
+    }}
+    return m;
+  }});
+  if(!isFinite(lo))return '';
+  let out='';
+  for(let k=lo;k<=hi;k+=W){{
+    const anyNonZero=maps.some(m=>(m.get(k)||0)>0);
+    if(!anyNonZero){{
+      out+=`<div class="crow" style="opacity:.4"><span class="rng">${{k}}–${{k+W-1}}</span><div class="bars"><div class="btrack"></div></div><div class="cvals"></div></div>`;
+      continue;
+    }}
+    let bars='', vals='';
+    statsByMonth.forEach((st,i)=>{{
+      const c=maps[i].get(k)||0;
+      const pct=st&&st.n?(c/st.n*100):0;
+      const w=(pct/maxpct*100).toFixed(1);
+      const col=colorForIdx(i);
+      const mObj=monthByYm(CMP_YMS[i]);
+      const tip=`${{mObj.label_cap}}: ${{pct.toFixed(1)}}% (${{c}} зак.)`;
+      bars+=`<div class="btrack" title="${{esc(tip)}}"><span class="bfill" style="width:${{w}}%;background:${{col}}"></span></div>`;
+      vals+=`<span style="color:${{c?col:'var(--muted)'}};opacity:${{c?1:.4}}" title="${{esc(tip)}}">${{c?pct.toFixed(0)+'%':'·'}}</span>`;
+    }});
+    out+=`<div class="crow"><span class="rng">${{k}}–${{k+W-1}}</span><div class="bars">${{bars}}</div><div class="cvals">${{vals}}</div></div>`;
+  }}
+  return out;
+}}
+
+function cmpCard(id,title,cls,statsByMonth,W){{
+  const valid=statsByMonth.filter(Boolean);
+  const first=valid[0], last=valid[valid.length-1];
+  const badge=(valid.length>=2)?deltaBadge(first.med,last.med):'';
+  const cstats=statsByMonth.map((st,i)=>{{
+    const m=monthByYm(CMP_YMS[i]);
+    const col=colorForIdx(i);
+    if(!st)return `<div class="cstat"><span class="mdot" style="background:${{col}};opacity:.35"></span><span>${{esc(m.label_short)}}:</span><span class="cn2">—</span></div>`;
+    return `<div class="cstat"><span class="mdot" style="background:${{col}}"></span><span>${{esc(m.label_short)}}:</span><span class="cv">${{st.med}}&#8202;₽</span><span class="cn2">(${{fmtN(st.n)}})</span></div>`;
+  }}).join('');
+  return `<article class="card ${{cls}}" id="${{id}}"><header><h3>${{esc(title)}}</h3>${{badge}}</header>`+
+    `<div class="cstats">${{cstats}}</div>`+
+    `<div class="hist">${{cmpHistHTML(statsByMonth,W)}}</div></article>`;
+}}
+
+function renderSingle(){{
+  const mObj=monthByYm(SINGLE_YM);
+  const ds=mObj[CUR_MKT];
+  const isWb=CUR_MKT==='wb';
+  const mktLabel=isWb?'Wildberries':'Ozon';
+  const exclSum=Object.values(ds.excl||{{}}).reduce((a,b)=>a+b,0);
+
+  document.getElementById('eyebrow').textContent=`${{mktLabel}} · АС-Фарм · ${{mObj.label}}`;
+  document.getElementById('lede').innerHTML=isWb
+    ? `Отчёт за все числа ${{mObj.label_gen}}. Цена = «Вайлдберриз реализовал Товар» — итоговая цена покупателя с СПП. Выбери товар и месяц сверху — или переключись на «Сравнить месяцы».`
+    : `Отчёт за все числа ${{mObj.label_gen}}. Цена = «Оплачено покупателем» (итог с СПП). Выбери товар и месяц сверху — или переключись на «Сравнить месяцы».`;
+
+  document.getElementById('metabox').innerHTML=`<div class="meta">`+
+    `<div class="m"><span class="mk">${{isWb?'Всего продаж':'Всего строк'}}</span><span class="mv">${{fmtN(ds.total)}}</span></div>`+
+    `<div class="m"><span class="mk">В анализе</span><span class="mv">${{fmtN(ds.kept)}}</span></div>`+
+    `<div class="m"><span class="mk">Отфильтровано</span><span class="mv">${{fmtN(exclSum)}}</span></div>`+
+    `<div class="m"><span class="mk">Товаров</span><span class="mv">${{ds.prods.length}}</span></div>`+
+    `<div class="m"><span class="mk">Регионов</span><span class="mv">${{ds.regions_count}}</span></div></div>`;
+  document.getElementById('exclbox').innerHTML=exclHTML(ds,isWb);
+  document.getElementById('cmptable').innerHTML='';
+  document.getElementById('footer').textContent=ds.footer||'';
+
+  const p=ds.prods.find(x=>x.art===CUR_ART)||ds.prods[0];
+  if(!p){{
     document.getElementById('pname').textContent='';
-    document.getElementById('grid').innerHTML='<p class="summary">Нет данных за этот период.</p>';
-    document.getElementById('summary').textContent='';
+    document.getElementById('summary').textContent='Нет данных за выбранный месяц.';
+    document.getElementById('grid').innerHTML='';
     document.getElementById('rest').textContent='';
     return;
   }}
-  const p=DATA.prods[+prodSel.value], minn=+minSel.value;
   document.getElementById('pname').textContent=p.name;
-  const all=p.regs.flatMap(r=>r.p);
-  let html=card('Все регионы','all',p.n,all);
-  const shown=p.regs.filter(r=>r.n>=minn);
-  const rest=p.regs.filter(r=>r.n<minn);
-  shown.forEach(r=>{{html+=card(r.r,'',r.n,r.p);}});
+  const minn=+minSel.value;
+  const q=(regQ.value||'').trim().toLowerCase();
+  const matching=p.regs.filter(r=>!q||r.r.toLowerCase().includes(q));
+  const shown=matching.filter(r=>q||r.n>=minn);
+  const rest=matching.filter(r=>!q&&r.n<minn);
+
+  let html=singleCard('Все регионы','all',p.all,ds.binw||25);
+  shown.forEach(r=>{{html+=singleCard(r.r,'',r,ds.binw||25);}});
   document.getElementById('grid').innerHTML=html;
-  document.getElementById('summary').innerHTML=`<b>${{esc(p.art)}}</b>: ${{p.n}} заказов в ${{p.regs.length}} регионах. Показано регионов с заказами от ${{minn}}: <b>${{shown.length}}</b>.`;
+  document.getElementById('summary').innerHTML=`<b>${{esc(p.art)}}</b> (${{esc(mObj.label)}}): ${{fmtN(p.n)}} заказов в ${{p.regs.length}} регионах. Показано регионов с заказами от ${{minn}}: <b>${{shown.length}}</b>.`;
   const restN=rest.reduce((s,r)=>s+r.n,0);
-  document.getElementById('rest').textContent=rest.length?`Ещё ${{rest.length}} регион(ов) с заказами меньше ${{minn}} — суммарно ${{restN}} заказов (скрыты, слишком мало данных для распределения).`:'';
+  document.getElementById('rest').textContent=rest.length?`Ещё ${{rest.length}} регион(ов) с заказами меньше ${{minn}} — суммарно ${{fmtN(restN)}} заказов (скрыты, слишком мало данных для распределения).`:'';
 }}
-function fillProds(){{
-  prodSel.innerHTML='';
-  DATA.prods.forEach((p,i)=>{{const o=document.createElement('option');o.value=i;o.textContent=`${{p.art}} — ${{p.n}} зак.`;prodSel.appendChild(o);}});
+
+function renderCompare(){{
+  const isWb=CUR_MKT==='wb';
+  const mktLabel=isWb?'Wildberries':'Ozon';
+  const mObjs=CMP_YMS.map(monthByYm);
+  const names=mObjs.map(m=>m.label_short).join(' · ');
+
+  document.getElementById('eyebrow').textContent=`${{mktLabel}} · АС-Фарм · сравнение: ${{names}}`;
+  document.getElementById('lede').innerHTML=`Сравнение цен покупок по выбранным месяцам на единой шкале 25&#8202;₽. Сдвиг Δ показывает изменение медианы от первого выбранного месяца к последнему. Нажми на строку в сводной таблице, чтобы перейти к гистограмме региона.`;
+  document.getElementById('exclbox').innerHTML=CMP_YMS.length<2
+    ? `<div class="hint-banner">Выбран только 1 месяц — отметь сверху ещё хотя бы один месяц, чтобы увидеть динамику и сдвиг медиан Δ.</div>`
+    : '';
+
+  const prodByMonth=mObjs.map(m=>m[CUR_MKT].prods.find(x=>x.art===CUR_ART)||null);
+  const anyProd=prodByMonth.find(Boolean);
+  document.getElementById('pname').textContent=anyProd?anyProd.name:'';
+
+  // Period summary cards
+  let prevMed=null;
+  const cmHtml=mObjs.map((m,i)=>{{
+    const ds=m[CUR_MKT];
+    const p=prodByMonth[i];
+    const col=colorForIdx(i);
+    const curMed=p?p.all.med:null;
+    const badge=(prevMed!=null&&curMed!=null)?deltaBadge(prevMed,curMed):'';
+    if(curMed!=null) prevMed=curMed;
+    return `<div class="cm-card" style="border-left-color:${{col}}">`+
+      `<div class="cm-h"><span>${{esc(m.label_cap)}}</span><span class="mdot" style="background:${{col}}"></span></div>`+
+      `<div class="cm-med">${{curMed!=null?curMed+'&#8202;₽':'нет продаж'}} ${{badge}}</div>`+
+      `<div class="cm-sub">${{p?`По товару: <b>${{fmtN(p.n)}}</b> зак. · `+p.regs.length+' рег.':'По товару: 0 зак.'}} · всего ${{fmtN(ds.kept)}}</div>`+
+      `</div>`;
+  }}).join('');
+  document.getElementById('metabox').innerHTML=`<div class="cmp-meta">${{cmHtml}}</div>`;
+
+  // Collect union of regions
+  const regMap=new Map();
+  prodByMonth.forEach((p,mi)=>{{
+    if(!p)return;
+    p.regs.forEach(rg=>{{
+      let row=regMap.get(rg.r);
+      if(!row){{row={{r:rg.r,stats:Array(mObjs.length).fill(null),totN:0,maxN:0}};regMap.set(rg.r,row);}}
+      row.stats[mi]=rg;
+      row.totN+=rg.n;
+      if(rg.n>row.maxN) row.maxN=rg.n;
+    }});
+  }});
+
+  const allStats=prodByMonth.map(p=>p?p.all:null);
+  const minn=+minSel.value;
+  const q=(regQ.value||'').trim().toLowerCase();
+  const sortBy=sortSel.value;
+
+  const allRegRows=[...regMap.values()].map(row=>{{
+    const v=row.stats.filter(Boolean);
+    row.delta=(v.length>=2)?(v[v.length-1].med - v[0].med):null;
+    return row;
+  }});
+
+  const matching=allRegRows.filter(r=>!q||r.r.toLowerCase().includes(q));
+  const shown=matching.filter(r=>q||r.maxN>=minn);
+  const rest=matching.filter(r=>!q&&r.maxN<minn);
+
+  shown.sort((a,b)=>{{
+    if(sortBy==='up') return (b.delta??-1e9)-(a.delta??-1e9)||b.totN-a.totN;
+    if(sortBy==='dn') return (a.delta??1e9)-(b.delta??1e9)||b.totN-a.totN;
+    if(sortBy==='abs') return Math.abs(b.delta??-1)-Math.abs(a.delta??-1)||b.totN-a.totN;
+    return b.totN-a.totN||a.r.localeCompare(b.r);
+  }});
+
+  // Summary table across regions
+  const thMonths=mObjs.map((m,i)=>`<th class="num"><span class="mdot" style="background:${{colorForIdx(i)}};margin-right:5px;vertical-align:middle"></span>${{esc(m.label_short)}}</th>`).join('');
+  function trRow(id,name,stats,isAll){{
+    const v=stats.filter(Boolean);
+    const badge=v.length>=2?deltaBadge(v[0].med,v[v.length-1].med):'<span style="color:var(--muted)">—</span>';
+    const tds=stats.map(st=>st
+      ? `<td class="num"><b>${{st.med}}&#8202;₽</b><span class="subn">(${{fmtN(st.n)}})</span></td>`
+      : `<td class="num" style="color:var(--muted)">—</td>`
+    ).join('');
+    return `<tr class="${{isAll?'allrow':''}}" data-target="${{id}}"><td>${{esc(name)}}</td>${{tds}}<td class="num">${{badge}}</td></tr>`;
+  }}
+  const tbRows=[trRow('card-all','Все регионы',allStats,true)]
+    .concat(shown.map((r,idx)=>trRow(`card-r-${{idx}}`,r.r,r.stats,false))).join('');
+  document.getElementById('cmptable').innerHTML=
+    `<details class="cmp-table-wrap" open><summary>Сводная таблица медиан по регионам (${{shown.length}} рег. + Все регионы)</summary>`+
+    `<div class="cmp-table-scroll"><table class="cmpt"><thead><tr><th>Регион</th>${{thMonths}}<th class="num">Δ (перв→посл)</th></tr></thead>`+
+    `<tbody>${{tbRows}}</tbody></table></div></details>`;
+  document.querySelectorAll('#cmptable tbody tr').forEach(tr=>tr.addEventListener('click',()=>{{
+    const el=document.getElementById(tr.dataset.target);
+    if(el) el.scrollIntoView({{behavior:'smooth',block:'start'}});
+  }}));
+
+  // Cards grid
+  const W=25;
+  let cardsHtml=cmpCard('card-all','Все регионы','all',allStats,W);
+  shown.forEach((r,idx)=>{{cardsHtml+=cmpCard(`card-r-${{idx}}`,r.r,'',r.stats,W);}});
+  document.getElementById('grid').innerHTML=cardsHtml;
+
+  const totOrders=prodByMonth.reduce((s,p)=>s+(p?p.n:0),0);
+  document.getElementById('summary').innerHTML=`<b>${{esc(CUR_ART)}}</b>: ${{fmtN(totOrders)}} заказов суммарно за ${{mObjs.length}} мес. в ${{allRegRows.length}} регионах. Показано регионов (от ${{minn}} зак. хотя бы в одном месяце): <b>${{shown.length}}</b>.`;
+  const restN=rest.reduce((s,r)=>s+r.totN,0);
+  document.getElementById('rest').textContent=rest.length?`Ещё ${{rest.length}} регион(ов) с заказами меньше ${{minn}} в каждом месяце — суммарно ${{fmtN(restN)}} заказов (скрыты).`:'';
+  document.getElementById('footer').textContent=mObjs.map(m=>`${{m.label_short}}: ${{m[CUR_MKT].footer}}`).join(' · ');
 }}
-function applyMarket(m){{
-  CUR=m; DATA=M[m].data; W=DATA.binw;
-  document.getElementById('eyebrow').innerHTML=M[m].eyebrow;
-  document.getElementById('lede').innerHTML=M[m].lede;
-  document.getElementById('meta').innerHTML=M[m].meta;
-  document.getElementById('exclbox').innerHTML=M[m].excl;
-  document.getElementById('footer').innerHTML=M[m].footer;
-  [...document.querySelectorAll('#mkt button')].forEach(b=>b.classList.toggle('on',b.dataset.m===m));
-  fillProds(); prodSel.value=0; render();
+
+function updateAll(){{
+  [...document.querySelectorAll('#mkt button')].forEach(b=>b.classList.toggle('on',b.dataset.m===CUR_MKT));
+  [...document.querySelectorAll('#mode button')].forEach(b=>b.classList.toggle('on',b.dataset.mode===MODE));
+  document.getElementById('sortwrap').style.display=MODE==='compare'?'':'none';
+  renderMonthBar();
+  fillProds();
+  writeHash();
+  if(MODE==='single') renderSingle();
+  else renderCompare();
 }}
-document.querySelectorAll('#mkt button').forEach(b=>b.addEventListener('click',()=>applyMarket(b.dataset.m)));
-prodSel.addEventListener('change',render);
-minSel.addEventListener('change',render);
-applyMarket('oz');
+
+document.querySelectorAll('#mkt button').forEach(b=>b.addEventListener('click',()=>{{
+  CUR_MKT=b.dataset.m;
+  updateAll();
+}}));
+document.querySelectorAll('#mode button').forEach(b=>b.addEventListener('click',()=>{{
+  MODE=b.dataset.mode;
+  if(MODE==='compare'&&CMP_YMS.length<2&&MONTHS.length>=2){{
+    CMP_YMS=MONTHS.slice(-Math.min(3,MONTHS.length)).map(x=>x.ym);
+  }}
+  updateAll();
+}}));
+prodSel.addEventListener('change',()=>{{CUR_ART=prodSel.value;writeHash();MODE==='single'?renderSingle():renderCompare();}});
+minSel.addEventListener('change',()=>{{MODE==='single'?renderSingle():renderCompare();}});
+sortSel.addEventListener('change',()=>{{if(MODE==='compare')renderCompare();}});
+regQ.addEventListener('input',()=>{{MODE==='single'?renderSingle():renderCompare();}});
+
+readHash();
+updateAll();
 </script>
 </body>
 </html>
@@ -926,9 +1437,12 @@ def _hmac_sha256(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
 
-def s3_put_public_html(bucket: str, key: str, content_bytes: bytes,
-                       access_key: str, secret_key: str) -> tuple[str, str]:
-    """Загружает HTML в Yandex Object Storage (AWS SigV4) и проверяет публичный readback по SHA-256."""
+def s3_put_public(bucket: str, key: str, content_bytes: bytes,
+                  access_key: str, secret_key: str, *,
+                  content_type: str = "text/html; charset=utf-8",
+                  cache_control: str = "public, max-age=300",
+                  verify_readback: bool = True) -> tuple[str, str]:
+    """Загружает объект в Yandex Object Storage (AWS SigV4) и проверяет публичный readback по SHA-256."""
     local_sha = hashlib.sha256(content_bytes).hexdigest()
     now_utc = dt.datetime.now(dt.timezone.utc)
     amz_date = now_utc.strftime("%Y%m%dT%H%M%SZ")
@@ -936,8 +1450,6 @@ def s3_put_public_html(bucket: str, key: str, content_bytes: bytes,
 
     host = "storage.yandexcloud.net"
     canonical_uri = "/" + urllib.parse.quote(f"{bucket}/{key}", safe="/-_.~")
-    content_type = "text/html; charset=utf-8"
-    cache_control = "public, max-age=3600"
     acl = "public-read"
 
     signed_headers_dict = {
@@ -997,47 +1509,36 @@ def s3_put_public_html(bucket: str, key: str, content_bytes: bytes,
         err_body = e.read().decode("utf-8", "ignore")[:400]
         raise RuntimeError(f"S3 PUT HTTP {e.code} on {url}: {err_body}") from e
 
-    # Mandatory public readback SHA-256 verification!
-    verify_url = f"{url}?v={int(time.time())}"
-    with urllib.request.urlopen(urllib.request.Request(verify_url), timeout=60, context=CTX) as r:
-        remote_bytes = r.read()
-        remote_ct = r.headers.get("Content-Type", "")
-    remote_sha = hashlib.sha256(remote_bytes).hexdigest()
-    if remote_sha != local_sha:
-        raise RuntimeError(f"S3 readback SHA-256 mismatch: local={local_sha[:12]} remote={remote_sha[:12]}")
-    log(f"S3 readback OK: {url} ({len(remote_bytes)} байт, ct={remote_ct}, sha256={local_sha[:12]})")
+    if verify_readback:
+        verify_url = f"{url}?v={int(time.time())}"
+        with urllib.request.urlopen(urllib.request.Request(verify_url), timeout=60, context=CTX) as r:
+            remote_bytes = r.read()
+            remote_ct = r.headers.get("Content-Type", "")
+        remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+        if remote_sha != local_sha:
+            raise RuntimeError(f"S3 readback SHA-256 mismatch: local={local_sha[:12]} remote={remote_sha[:12]}")
+        log(f"S3 readback OK: {url} ({len(remote_bytes)} байт, ct={remote_ct}, sha256={local_sha[:12]})")
     return url, local_sha
 
 
 # ── GITHUB DASHBOARD AUTO-UPDATER ────────────────────────────────────────────
 
-def merge_month_link(links: list[dict[str, str]], url: str, label: str) -> list[dict[str, str]]:
-    """Вставляет или обновляет ссылку месяца в хронологическом порядке без дублей."""
-    mon_inv = {v: k for k, v in MONTH_NOM.items()}
-
-    def sort_key(item: dict[str, str]) -> tuple[int, int, str]:
-        lbl = (item.get("label") or "").strip().lower()
-        parts = lbl.split()
-        if len(parts) == 2 and parts[0] in mon_inv and parts[1].isdigit():
-            return (int(parts[1]), mon_inv[parts[0]], lbl)
-        return (9999, 99, lbl)
-
-    out = []
-    replaced = False
-    for it in links:
-        if (it.get("label") or "").strip().lower() == label.lower() or (it.get("url") or "").strip() == url:
-            if not replaced:
-                out.append({"url": url, "label": label})
-                replaced = True
-        else:
-            out.append(it)
-    if not replaced:
-        out.append({"url": url, "label": label})
-    out.sort(key=sort_key)
-    return out
+def build_dashboard_link_label(months: list[dict[str, Any]]) -> str:
+    ordered = sorted(months, key=lambda x: x["ym"])
+    if not ordered:
+        return "Открыть дашборд (все месяцы и сравнение)"
+    if len(ordered) == 1:
+        return f"Дашборд ({ordered[0]['label']})"
+    y0, m0 = parse_ym(ordered[0]["ym"])
+    y1, m1 = parse_ym(ordered[-1]["ym"])
+    if y0 == y1:
+        span = f"{MONTH_SHORT[m0]}–{MONTH_SHORT[m1]} {y1}"
+    else:
+        span = f"{MONTH_SHORT[m0]} {y0} – {MONTH_SHORT[m1]} {y1}"
+    return f"Дашборд ({span} · все месяцы и сравнение)"
 
 
-def update_dashboard_links(pat: str, url: str, label: str, ym: str) -> dict[str, Any]:
+def update_dashboard_card_link(pat: str, dash_url: str, months: list[dict[str, Any]], ym: str) -> dict[str, Any]:
     api_url = f"https://api.github.com/repos/{GITHUB_PAGES_REPO}/contents/{GITHUB_AUTOMATIONS_PATH}"
     headers = {
         "Authorization": f"token {pat}",
@@ -1045,6 +1546,8 @@ def update_dashboard_links(pat: str, url: str, label: str, ym: str) -> dict[str,
         "Content-Type": "application/json",
         "User-Agent": "asfarm-price-dist-regions",
     }
+    label = build_dashboard_link_label(months)
+    new_links = [{"url": dash_url, "label": label}]
     for _ in range(3):
         st, d, _ = _http_json(api_url, headers, method="GET", timeout=30)
         if st != 200 or not isinstance(d, dict):
@@ -1053,15 +1556,13 @@ def update_dashboard_links(pat: str, url: str, label: str, ym: str) -> dict[str,
         card = next((it for it in doc.get("items", []) if it.get("id") == "price_dist_regions"), None)
         if not card:
             raise RuntimeError("Карточка price_dist_regions не найдена в automations.json")
-        old_links = card.get("links") or []
-        new_links = merge_month_link(old_links, url, label)
-        if new_links == old_links:
-            log("Дашборд: ссылка уже актуальна, коммит не нужен")
-            return {"updated": False, "links_count": len(new_links)}
+        if card.get("links") == new_links:
+            log("Дашборд: ссылка и подпись уже актуальны, коммит не нужен")
+            return {"updated": False, "label": label}
         card["links"] = new_links
         payload_bytes = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         put_body = {
-            "message": f"price_dist_regions: add {ym} ({label})",
+            "message": f"price_dist_regions: update unified dashboard ({ym})",
             "content": base64.b64encode(payload_bytes).decode("ascii"),
             "sha": d["sha"],
         }
@@ -1071,8 +1572,8 @@ def update_dashboard_links(pat: str, url: str, label: str, ym: str) -> dict[str,
         if st2 not in (200, 201):
             raise RuntimeError(f"GitHub PUT automations.json HTTP {st2}: {str(res)[:300]}")
         commit_sha = (res.get("commit") or {}).get("sha", "")
-        log(f"Дашборд обновлён: commit={commit_sha[:10]}, ссылок={len(new_links)}")
-        return {"updated": True, "commit": commit_sha, "links_count": len(new_links)}
+        log(f"Дашборд обновлён: commit={commit_sha[:10]}, label='{label}'")
+        return {"updated": True, "commit": commit_sha, "label": label}
     raise RuntimeError("GitHub PUT automations.json: 3 конфликта 409 подряд")
 
 
@@ -1084,7 +1585,6 @@ def send_owner_telegram(cfg: dict[str, str], text: str) -> bool:
     if not bot or not chat:
         return False
     now = dt.datetime.now(MSK)
-    # Будни 09:00–19:59 МСК со звуком, иначе тихо
     quiet = not (now.weekday() < 5 and 9 <= now.hour < 20)
     body = {
         "chat_id": chat,
@@ -1103,7 +1603,7 @@ def send_owner_telegram(cfg: dict[str, str], text: str) -> bool:
     return st == 200
 
 
-# ── STATE & MAIN ─────────────────────────────────────────────────────────────
+# ── STATE, MONTHS STORE & MAIN ───────────────────────────────────────────────
 
 def load_state(path: Path) -> dict[str, Any]:
     if path.exists():
@@ -1121,6 +1621,19 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def load_all_months(months_dir: Path) -> list[dict[str, Any]]:
+    out = []
+    if months_dir.exists():
+        for p in sorted(months_dir.glob("????-??.json")):
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                if rec.get("ym") and rec.get("oz") and rec.get("wb"):
+                    out.append(rec)
+            except Exception as e:
+                log(f"Ошибка чтения месяца {p}: {e}")
+    return out
+
+
 def verify_live_url(url: str) -> bool:
     try:
         req = urllib.request.Request(url, method="HEAD")
@@ -1135,28 +1648,69 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     cfg = load_config(config_dir)
     state_path = Path(args.state_path or os.environ.get("STATE_PATH", str(config_dir / "price-dist-regions-state.json")))
     cache_dir = Path(args.cache_dir or os.environ.get("CACHE_DIR", str(config_dir / "price-dist-cache")))
+    months_dir = Path(args.months_dir or os.environ.get("MONTHS_DIR", str(config_dir / "price-dist-months")))
+    months_dir.mkdir(parents=True, exist_ok=True)
+
+    # Mode 1: Rebuild unified dashboard only from existing months_dir JSONs
+    if args.rebuild_dashboard:
+        months = load_all_months(months_dir)
+        if not months:
+            raise RuntimeError(f"В {months_dir} нет ни одного файла месяца YYYY-MM.json")
+        dash_html = render_unified_dashboard_html(months)
+        dash_bytes = dash_html.encode("utf-8")
+        dash_sha = hashlib.sha256(dash_bytes).hexdigest()
+        out_p = Path(args.output) if args.output else (months_dir / DASHBOARD_FILENAME)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(dash_bytes)
+        res: dict[str, Any] = {
+            "ok": True,
+            "status": "dry_run" if args.dry_run else "dashboard_rebuilt",
+            "months": [m["ym"] for m in months],
+            "output_path": str(out_p),
+            "bytes": len(dash_bytes),
+            "sha256": dash_sha,
+        }
+        if not args.dry_run:
+            s3_ak = cfg.get("S3_ACCESS_KEY", "").strip()
+            s3_sk = cfg.get("S3_SECRET_KEY", "").strip()
+            s3_bucket = cfg.get("S3_BUCKET", DEFAULT_S3_BUCKET).strip()
+            if not s3_ak or not s3_sk:
+                raise RuntimeError("Нет S3_ACCESS_KEY / S3_SECRET_KEY")
+            dash_url, dash_sha = s3_put_public(
+                s3_bucket, DASHBOARD_FILENAME, dash_bytes, s3_ak, s3_sk,
+                content_type="text/html; charset=utf-8", cache_control="public, max-age=300",
+            )
+            res["url"] = dash_url
+            res["sha256"] = dash_sha
+            if not args.skip_dashboard:
+                pat = cfg.get("STATUS_PAT", "").strip()
+                if pat:
+                    res["dashboard"] = update_dashboard_card_link(pat, dash_url, months, months[-1]["ym"])
+        return res
 
     year, month = parse_ym(args.month)
     bounds = month_bounds(year, month)
     ym = bounds["ym"]
     state = load_state(state_path)
     prev = (state.get("months") or {}).get(ym)
+    s3_bucket = cfg.get("S3_BUCKET", DEFAULT_S3_BUCKET).strip()
+    dash_expected_url = f"{S3_ENDPOINT}/{s3_bucket}/{DASHBOARD_FILENAME}"
 
-    if prev and not args.force and not args.dry_run:
-        prev_url = prev.get("url", "")
-        if prev_url and verify_live_url(prev_url):
-            log(f"Месяц {ym} уже опубликован и доступен: {prev_url}")
+    if prev and (months_dir / f"{ym}.json").exists() and not args.force and not args.dry_run:
+        if verify_live_url(dash_expected_url):
+            log(f"Месяц {ym} уже в дашборде и доступен: {dash_expected_url}")
             return {
                 "ok": True,
                 "status": "already_published",
                 "month": ym,
                 "label": bounds["label_nom"],
-                "url": prev_url,
-                "sha256": prev.get("sha256", ""),
+                "url": dash_expected_url,
+                "dashboard_sha256": state.get("dashboard_sha256", ""),
+                "months": sorted(state.get("months", {}).keys()),
                 "oz_kept": prev.get("oz_kept", 0),
                 "wb_kept": prev.get("wb_kept", 0),
             }
-        log(f"Предыдущий URL {prev_url} недоступен — пересобираю {ym}")
+        log(f"Дашборд {dash_expected_url} недоступен — пересобираю с {ym}")
 
     wb_cache = cache_dir / ym / "wb_detailed.json"
     oz_cache = cache_dir / ym / "oz_raw.json"
@@ -1189,33 +1743,39 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             f"WB kept={wb_ds['kept']} (total={wb_ds['total']})"
         )
 
-    html_text = render_html(bounds, oz_ds, wb_ds, wb_reports_count=wb_reports_count)
-    html_bytes = html_text.encode("utf-8")
-    local_sha = hashlib.sha256(html_bytes).hexdigest()
+    month_rec = build_compact_month_record(bounds, oz_ds, wb_ds, wb_reports_count=wb_reports_count)
+    month_json_path = months_dir / f"{ym}.json"
+    month_json_bytes = json.dumps(month_rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    month_json_path.write_bytes(month_json_bytes)
+    log(f"Компактный JSON месяца сохранён: {month_json_path} ({len(month_json_bytes)} байт)")
 
-    out_path = Path(args.output) if args.output else (cache_dir / ym / bounds["filename"])
+    all_months = load_all_months(months_dir)
+    dash_html = render_unified_dashboard_html(all_months)
+    dash_bytes = dash_html.encode("utf-8")
+    dash_sha = hashlib.sha256(dash_bytes).hexdigest()
+
+    out_path = Path(args.output) if args.output else (months_dir / DASHBOARD_FILENAME)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(html_bytes)
-    log(f"HTML собран: {out_path} ({len(html_bytes)} байт, sha256={local_sha[:12]})")
+    out_path.write_bytes(dash_bytes)
+    log(f"Единый дашборд собран ({len(all_months)} мес.): {out_path} ({len(dash_bytes)} байт, sha256={dash_sha[:12]})")
 
     receipt: dict[str, Any] = {
         "ok": True,
         "status": "dry_run" if args.dry_run else "published",
         "month": ym,
         "label": bounds["label_nom"],
+        "months": [m["ym"] for m in all_months],
         "output_path": str(out_path),
-        "bytes": len(html_bytes),
-        "sha256": local_sha,
+        "bytes": len(dash_bytes),
+        "sha256": dash_sha,
         "oz_total": oz_ds["total"],
         "oz_kept": oz_ds["kept"],
         "oz_prods": len(oz_ds["prods"]),
         "oz_regions": oz_ds["regions_count"],
-        "oz_excl": oz_ds["excl"],
         "wb_total": wb_ds["total"],
         "wb_kept": wb_ds["kept"],
         "wb_prods": len(wb_ds["prods"]),
         "wb_regions": wb_ds["regions_count"],
-        "wb_excl": wb_ds["excl"],
     }
 
     if args.dry_run:
@@ -1223,38 +1783,46 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     s3_ak = cfg.get("S3_ACCESS_KEY", "").strip()
     s3_sk = cfg.get("S3_SECRET_KEY", "").strip()
-    s3_bucket = cfg.get("S3_BUCKET", DEFAULT_S3_BUCKET).strip()
     if not s3_ak or not s3_sk:
         raise RuntimeError("Нет S3_ACCESS_KEY / S3_SECRET_KEY для загрузки в Яндекс Облако")
 
-    pub_url, pub_sha = s3_put_public_html(s3_bucket, bounds["filename"], html_bytes, s3_ak, s3_sk)
-    receipt["url"] = pub_url
-    receipt["sha256"] = pub_sha
+    # Backup compact month JSON in S3 + publish unified dashboard HTML with SHA-256 readback
+    s3_put_public(
+        s3_bucket, f"ceny-regiony-data-{ym}.json", month_json_bytes, s3_ak, s3_sk,
+        content_type="application/json; charset=utf-8", cache_control="public, max-age=3600",
+        verify_readback=False,
+    )
+    dash_url, dash_sha = s3_put_public(
+        s3_bucket, DASHBOARD_FILENAME, dash_bytes, s3_ak, s3_sk,
+        content_type="text/html; charset=utf-8", cache_control="public, max-age=300",
+        verify_readback=True,
+    )
+    receipt["url"] = dash_url
+    receipt["sha256"] = dash_sha
 
     if not args.skip_dashboard:
         pat = cfg.get("STATUS_PAT", "").strip()
         if not pat:
             raise RuntimeError("Нет STATUS_PAT для обновления дашборда automations.json")
-        dash_res = update_dashboard_links(pat, pub_url, bounds["label_nom"], ym)
-        receipt["dashboard"] = dash_res
+        receipt["dashboard"] = update_dashboard_card_link(pat, dash_url, all_months, ym)
 
     state.setdefault("months", {})[ym] = {
-        "url": pub_url,
         "label": bounds["label_nom"],
-        "sha256": pub_sha,
-        "bytes": len(html_bytes),
         "oz_kept": oz_ds["kept"],
         "wb_kept": wb_ds["kept"],
         "generated_at": dt.datetime.now(MSK).isoformat(timespec="seconds"),
     }
+    state["dashboard_url"] = dash_url
+    state["dashboard_sha256"] = dash_sha
     save_state(state_path, state)
 
     if not args.no_notify:
+        direct_month_url = f"{dash_url}#m=oz&ym={ym}"
         msg = (
-            f"📊 <b>Цены покупок по регионам — {bounds['label_nom']}</b>\n"
+            f"📊 <b>Цены покупок по регионам — добавлен {bounds['label_nom']}</b>\n"
             f"• Ozon: {_fmt_num(oz_ds['kept']).replace(',', ' ')} зак. ({len(oz_ds['prods'])} тов., {oz_ds['regions_count']} рег.)\n"
             f"• WB: {_fmt_num(wb_ds['kept']).replace(',', ' ')} прод. ({len(wb_ds['prods'])} тов., {wb_ds['regions_count']} рег.)\n"
-            f"🔗 <a href=\"{pub_url}\">Открыть отчёт</a> · дашборд обновлён."
+            f"🔗 <a href=\"{direct_month_url}\">Открыть дашборд ({len(all_months)} мес. + сравнение)</a>"
         )
         receipt["notified"] = send_owner_telegram(cfg, msg)
 
@@ -1262,12 +1830,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Сборка и публикация помесячного отчёта цен по регионам (Ozon + WB)")
+    ap = argparse.ArgumentParser(description="Сборка и публикация единого дашборда цен по регионам (Ozon + WB)")
     ap.add_argument("--month", help="Целевой месяц YYYY-MM (по умолчанию прошлый закрытый месяц по МСК)")
+    ap.add_argument("--rebuild-dashboard", action="store_true", help="Пересобрать единый дашборд из уже сохранённых YYYY-MM.json")
     ap.add_argument("--config-dir", help="Папка с config.json / status-config.json / price-regions-s3.json")
     ap.add_argument("--state-path", help="Путь к state JSON")
     ap.add_argument("--cache-dir", help="Папка кэша сырых выгрузок")
-    ap.add_argument("--output", help="Путь сохранения локального HTML")
+    ap.add_argument("--months-dir", help="Папка компактных помесячных JSON (YYYY-MM.json)")
+    ap.add_argument("--output", help="Путь сохранения локального HTML дашборда")
     ap.add_argument("--dry-run", action="store_true", help="Собрать локально без заливки в S3 и без правки дашборда")
     ap.add_argument("--force", action="store_true", help="Пересобрать и перезалить даже если месяц уже в state")
     ap.add_argument("--refresh", action="store_true", help="Перекачать сырые данные API поверх кэша")
