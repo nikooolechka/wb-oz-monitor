@@ -1,33 +1,27 @@
-name: 1C recipes → МАТРИЦА
-
-# Еженедельная сверка карточек товара из выгрузки 1С (письмо Mail.ru) с
-# таблицей ОП АС Фарм → МАТРИЦА. Выгрузка приходит по пятницам ~18:00 МСК,
-# поэтому запуск в субботу утром. Можно запустить вручную (workflow_dispatch),
-# в т.ч. в режиме DRY-RUN (ничего не меняет).
+# DEPRECATED (2026-12-10): перенесено на VPS (/root/asfarm_jobs/recipes_1c.py) + n8n (VjBtg213BC12fohQ).
+# Расписание в GitHub Actions отключено; флаг KEEP_RECIPE_EMAIL=1 снят.
+name: Рецептуры 1С → МАТРИЦА (DEPRECATED — перенесено в n8n VjBtg213BC12fohQ)
 
 on:
-  schedule:
-    - cron: "0 4 * * 6"   # суббота 04:00 UTC = 07:00 МСК
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "DRY-RUN (1 = только показать, ничего не менять)"
+        description: "Режим проверки (1 = ничего не писать и письмо не удалять)"
         required: false
-        default: "0"
+        default: "1"
 
 jobs:
-  reconcile:
+  sync:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - name: Сверка 1С → МАТРИЦА
-        env:
+          python-version: "3.11"
+      - run: pip install -q openpyxl google-api-python-client google-auth
+      - env:
+          MAILRU_USER: ${{ secrets.MAILRU_USER }}
           MAILRU_APP_PASS: ${{ secrets.MAILRU_APP_PASS }}
           GSHEETS_SA_JSON: ${{ secrets.GSHEETS_SA_JSON }}
-          DRY_RUN: ${{ github.event.inputs.dry_run }}
-          KEEP_RECIPE_EMAIL: "1"   # оставить пятничное письмо рецептур в INBOX (сверка animal_nabor); убрать после проверки
+          DRY_RUN: ${{ github.event.inputs.dry_run || '1' }}
         run: python recipes_1c.py
