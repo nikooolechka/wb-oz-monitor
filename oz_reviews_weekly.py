@@ -17,8 +17,8 @@ MSK = timezone(timedelta(hours=3))
 
 
 def _in_send_window(now_msk):
-    """Сводку отзывов Ozon шлём строго по понедельникам днём (09:00–20:00 МСК)."""
-    return now_msk.weekday() == 0 and 9 <= now_msk.hour < 20
+    """Отправка днём в будни (пн–пт 09:00–20:00 МСК): штатно пн 15:00, а при задержке/ночном сборе — досыл утром с 09:00 (дедуп 1×/нед)."""
+    return now_msk.weekday() <= 4 and 9 <= now_msk.hour < 20
 
 
 def read_archive():
@@ -42,8 +42,8 @@ def main():
     now_msk = datetime.now(MSK)
     if not DRY and not _in_send_window(now_msk):
         print(
-            f"вне окна отправки ({now_msk.strftime('%Y-%m-%d %H:%M МСК, wd=' + str(now_msk.weekday()))}) — "
-            "сводка отзывов Ozon отправляется только по понедельникам 09:00–20:00 МСК, пропуск",
+            f"вне дневного окна отправки ({now_msk.strftime('%Y-%m-%d %H:%M МСК, wd=' + str(now_msk.weekday()))}) — "
+            "ночью и в выходные не шлём, отложено до утреннего окна 09:00 МСК",
             flush=True,
         )
         return
