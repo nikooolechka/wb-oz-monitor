@@ -1,9 +1,8 @@
 name: Отзывы Ozon — еженедельная сводка
 on:
-  schedule:
-    - cron: "0 12 * * 1"     # 15:00 МСК (как WB)
-    - cron: "0 14 * * 1"     # 17:00 МСК (резерв)
-    - cron: "0 16 * * 1"     # 19:00 МСК (резерв)
+  # ВАЖНО (2026-12-14): GitHub schedule-крон удалён — он дрейфовал на 10–13 ч и слал сводку
+  # во вторник в 04:11 МСК ночью. Точный запуск делает n8n-диспетчер vQkeKacdmWYfulqS
+  # строго по понедельникам в 15:00 МСК через workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry: { type: boolean, default: false, description: "1=не слать в канал" }
