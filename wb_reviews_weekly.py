@@ -263,47 +263,55 @@ def _pick_before(snaps, on_or_before):
 
 def build_delta_report(mon_this):
     """Корректный недельный отчёт = ДЕЛЬТА рейтинг-снимков пн→пн (всего + звёзды, включая чистые
-    звёзды). Одно сообщение WB+Ozon. Возвращает статус:
-      ("DELTA", msg) — дельта собрана, слать;
-      ("WAIT", None) — снимок ПРОШЛОЙ недели есть у обеих площадок, но ЭТОЙ недели ещё нет
-                        (напр. Ozon-снимок 09/12:00 ещё не отработал) → НЕ слать, НЕ дедупить, ждать след. прогон;
-      ("OLD",  None) — снимка прошлой недели нет (первый понедельник) → caller шлёт старый отчёт."""
+    звёзды без текста). Одно сообщение WB+Ozon. НИКОГДА не откатывается к неполному текстовому архиву!
+    Возвращает статус:
+      ("DELTA", msg) — дельта собрана по обеим площадкам, слать;
+      ("WAIT", reason) — свежий снимок ЭТОЙ недели (WB или Ozon) ещё не готов → НЕ слать, ждать след. прогон;
+      ("ERR", reason)  — отсутствует базовый снимок за прошлые 2 недели → ошибка/алерт в личку, НЕ слать недосчёт."""
     g = _snap_globals()
-    prev_lo = (mon_this - timedelta(days=9)).isoformat()   # окно снимка ПРОШЛОЙ недели ~ прошлый пн
+    prev_lo = (mon_this - timedelta(days=9)).isoformat()     # штатное окно 1 недели (~прошлый пн)
     prev_hi = (mon_this - timedelta(days=5)).isoformat()
-    cur_min = (mon_this - timedelta(days=1)).isoformat()   # снимок ЭТОЙ недели (дата >= почти пн)
+    prev_lo_2w = (mon_this - timedelta(days=16)).isoformat() # страховка: если 1 пн был пропущен — берём честный период 2 нед
+    cur_min = (mon_this - timedelta(days=1)).isoformat()     # снимок ЭТОЙ недели
     title = {"WB": "🟣 <b>Wildberries</b>", "OZON": "🔵 <b>Ozon</b>"}
     prevs = {}; curs = {}
     for p in ("WB", "OZON"):
         pv = [s for s in g[p] if prev_lo <= s["date"] <= prev_hi]
+        if not pv:
+            pv = [s for s in g[p] if prev_lo_2w <= s["date"] <= prev_hi]
         prevs[p] = pv[-1] if pv else None
         cv = [s for s in g[p] if s["date"] >= cur_min]
         curs[p] = cv[-1] if cv else None
-    prev_ok = all(prevs[p] for p in ("WB", "OZON"))
-    cur_ok = all(curs[p] for p in ("WB", "OZON"))
-    if not prev_ok:
-        return ("OLD", None)
-    if not cur_ok:
-        return ("WAIT", None)
-    blocks = []; period_lo = None
+
+    missing_cur = [p for p in ("WB", "OZON") if not curs[p]]
+    if missing_cur:
+        return ("WAIT", f"нет снимка ЭТОЙ недели в rating_snapshots: {', '.join(missing_cur)}")
+    missing_prev = [p for p in ("WB", "OZON") if not prevs[p]]
+    if missing_prev:
+        return ("ERR", f"нет базового снимка прошлой недели в rating_snapshots: {', '.join(missing_prev)}")
+
+    from datetime import date as _date
+    blocks = []
+    same_prev = prevs["WB"]["date"] == prevs["OZON"]["date"]
+    hi_date = mon_this - timedelta(days=1)
     for p in ("WB", "OZON"):
         cur = curs[p]; prev = prevs[p]
-        dt = cur["total"] - prev["total"]
+        dt_cnt = cur["total"] - prev["total"]
         dd = {s: cur["dist"][s] - prev["dist"][s] for s in (5, 4, 3, 2, 1)}
-        if period_lo is None or prev["date"] > period_lo:
-            period_lo = prev["date"]
         negs_src = archive_week if p == "WB" else _oz_archive_week
         negs = [r for r in negs_src(prev["date"], cur["date"]) if (r["score"] or 5) <= 3]
         reasons = cluster_reasons(negs)
-        b = [title[p], f"Новых отзывов: <b>{max(dt,0)}</b>",
-             f"⭐️5 — <b>{max(dd[5],0)}</b>   ⭐️4 — <b>{max(dd[4],0)}</b>   ⭐️3 — <b>{max(dd[3],0)}</b>   "
-             f"⭐️2 — <b>{max(dd[2],0)}</b>   ⭐️1 — <b>{max(dd[1],0)}</b>"]
+        p_lo = _date.fromisoformat(prev["date"])
+        p_hi = _date.fromisoformat(cur["date"]) - timedelta(days=1)
+        hdr_line = title[p] if same_prev else f"{title[p]} ({p_lo.strftime('%d.%m')} – {p_hi.strftime('%d.%m')})"
+        b = [hdr_line, f"Новых отзывов: <b>{max(dt_cnt, 0)}</b>",
+             f"⭐️5 — <b>{max(dd[5], 0)}</b>   ⭐️4 — <b>{max(dd[4], 0)}</b>   ⭐️3 — <b>{max(dd[3], 0)}</b>   "
+             f"⭐️2 — <b>{max(dd[2], 0)}</b>   ⭐️1 — <b>{max(dd[1], 0)}</b>"]
         if reasons:
             b += ["<b>Частые причины негатива:</b>"] + reasons
         blocks.append("\n".join(b))
-    from datetime import date as _date
-    lo = _date.fromisoformat(period_lo); hi = mon_this - timedelta(days=1)
-    head = ["📊 <b>Отзывы за неделю</b>", f"{lo.strftime('%d.%m')} – {hi.strftime('%d.%m')}", ""]
+    lo_all = _date.fromisoformat(max(prevs["WB"]["date"], prevs["OZON"]["date"]))
+    head = ["📊 <b>Отзывы за неделю</b>", f"{lo_all.strftime('%d.%m')} – {hi_date.strftime('%d.%m')}", ""]
     msg = "\n".join(head) + "\n\n".join(blocks) + "\n\nЧеловек, обрати внимание😏"
     return ("DELTA", msg)
 
@@ -394,39 +402,17 @@ def main():
         with open(state_path, "w", encoding="utf-8") as f:
             json.dump({"last_sent_week": week_key}, f)  # дублёр в репо
 
-    # ПРЕДПОЧТИТЕЛЬНО: корректный ДЕЛЬТА-отчёт (всего+звёзды, WB+Ozon одним сообщением, вкл. чистые звёзды)
+    # ТОЛЬКО корректный ДЕЛЬТА-отчёт (всего+звёзды, WB+Ozon одним сообщением, вкл. чистые звёзды).
+    # ЗАПРЕЩЕНО откатываться к текстовому архиву (reviews_wb/reviews_ozon) — там недосчёт ~4× без чистых звёзд!
     status, payload = build_delta_report(mon_this)
     if status == "DELTA":
         print("--- ДЕЛЬТА-ОТЧЁТ (корректный) ---\n" + payload, flush=True)
         _send_and_save(payload)
         return
     if status == "WAIT":
-        # В понедельник и утром вторника (до 12:00 МСК) ждём свежий снимок Ozon для объединённого отчёта;
-        # если ко вторнику после 12:00 снимка всё ещё нет — не теряем неделю, шлём WB-сводку из архива.
-        if now_msk.weekday() == 0 or (now_msk.weekday() == 1 and now_msk.hour < 12):
-            print("снимок ЭТОЙ недели ещё не готов (жду Ozon/WB-снимок) — НЕ шлю и НЕ дедуплю, поймает след. прогон", flush=True)
-            return
-        print("снимок Ozon не пришёл ко вторнику 12:00 МСК — досылаю WB-сводку из архива, чтобы не потерять неделю", flush=True)
-
-    # ЗАПАС (первый понедельник — нет снимка прошлой недели): старый отчёт из архива (только WB, недосчёт)
-    lo, hi = mon_this - timedelta(days=7), mon_this - timedelta(days=1)
-    wk = archive_week(lo.isoformat(), hi.isoformat())
-    st = {5: 0, 4: 0, 3: 0, 2: 0, 1: 0}
-    for r in wk:
-        if r["score"] in st:
-            st[r["score"]] += 1
-    reasons = cluster_reasons([r for r in wk if (r["score"] or 5) <= 3])
-    lines = ["📊 <b>Отзывы WB за неделю</b>",
-             f"{lo.strftime('%d.%m')} – {hi.strftime('%d.%m')} было <b>{len(wk)} отзывов!</b>", "",
-             f"⭐️ 5 звёзд — <b>{st[5]}</b>", f"⭐️ 4 звезды — <b>{st[4]}</b>",
-             f"⭐️ 3 звезды — <b>{st[3]}</b>", f"⭐️ 2 звезды — <b>{st[2]}</b>",
-             f"⭐️ 1 звезда — <b>{st[1]}</b>"]
-    if reasons:
-        lines += ["", "⚠️ <b>Самые частые причины негатива:</b>"] + reasons
-    lines += ["", "Человек, обрати внимание😏"]
-    msg = "\n".join(lines)
-    print("--- СВОДКА (запасной старый формат, из архива) ---\n" + msg, flush=True)
-    _send_and_save(msg)
+        print(f"ОЖИДАНИЕ снимка рейтинга ({payload}) — НЕ шлю неполный архивный отчёт и НЕ дедуплю, жду снимок", flush=True)
+        return
+    raise RuntimeError(f"Сводка отзывов не отправлена (запрет неполного архивного счёта): {payload}")
 
 
 if __name__ == "__main__":
