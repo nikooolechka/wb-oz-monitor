@@ -349,10 +349,11 @@ def main():
     if today.weekday() == 0 or os.environ.get("SNAP") == "1":
         snapshot_wb_ratings()
 
-    # 2) ОТЧЁТ — только по понедельникам (или всегда при DRY для теста). Считаем ИЗ АРХИВА.
-    is_monday = today.weekday() == 0
-    if MODE == "archive" or (not is_monday and not DRY):
-        print("режим архива / не понедельник — отчёт не формирую", flush=True)
+    # 2) ОТЧЁТ — строго по понедельникам днём (09:00–20:00 МСК) или при DRY для теста. Считаем ИЗ АРХИВА.
+    now_msk = datetime.now(MSK)
+    is_monday_day = (now_msk.weekday() == 0) and (9 <= now_msk.hour < 20)
+    if MODE == "archive" or (not is_monday_day and not DRY):
+        print(f"режим архива / вне окна пн 09:00–20:00 МСК ({now_msk.strftime('%Y-%m-%d %H:%M')}) — отчёт не формирую", flush=True)
         return
 
     mon_this = today - timedelta(days=today.weekday())
