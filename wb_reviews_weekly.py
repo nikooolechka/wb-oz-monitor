@@ -345,18 +345,27 @@ def main():
         print("сбор не удался (не критично для отчёта):", str(e)[:150], flush=True)
 
     # 1b) СНИМОК рейтинга WB по карточкам (для недельной дельты пн→пн, включая чистые звёзды).
-    #     Раз в неделю (понедельник), чтобы не плодить строки. SNAP=1 — форс (тест/базовый замер).
-    if today.weekday() == 0 or os.environ.get("SNAP") == "1":
+    #     Штатно в понедельник, плюс авто-добор в будни, если за эту неделю снимка WB ещё нет.
+    mon_this = today - timedelta(days=today.weekday())
+    need_wb_snap = (today.weekday() == 0) or (os.environ.get("SNAP") == "1")
+    if not need_wb_snap and today.weekday() <= 4:
+        try:
+            wb_snaps = _snap_globals().get("WB") or []
+            if not any(s["date"] >= mon_this.isoformat() for s in wb_snaps):
+                need_wb_snap = True
+        except Exception:
+            pass
+    if need_wb_snap:
         snapshot_wb_ratings()
 
-    # 2) ОТЧЁТ — строго по понедельникам днём (09:00–20:00 МСК) или при DRY для теста. Считаем ИЗ АРХИВА.
+    # 2) ОТЧЁТ — днём в будни (09:00–20:00 МСК) или при DRY для теста.
+    #    Штатно уходит в понедельник; если пн задержался или ночной сбор пришёл позже — досылается утром (дедуп 1×/нед).
     now_msk = datetime.now(MSK)
-    is_monday_day = (now_msk.weekday() == 0) and (9 <= now_msk.hour < 20)
-    if MODE == "archive" or (not is_monday_day and not DRY):
-        print(f"режим архива / вне окна пн 09:00–20:00 МСК ({now_msk.strftime('%Y-%m-%d %H:%M')}) — отчёт не формирую", flush=True)
+    in_day_window = (now_msk.weekday() <= 4) and (9 <= now_msk.hour < 20)
+    if MODE == "archive" or (not in_day_window and not DRY):
+        print(f"режим архива / вне дневного окна пн–пт 09:00–20:00 МСК ({now_msk.strftime('%Y-%m-%d %H:%M')}) — отложено до утра", flush=True)
         return
 
-    mon_this = today - timedelta(days=today.weekday())
     week_key = mon_this.isoformat()
     state_path = "data/reviews_weekly_state.json"
     # ДЕДУП устойчив к гонкам git: маркер недели в ЯЧЕЙКЕ Sheets (reviews_weekly_state!A1),
@@ -370,6 +379,9 @@ def main():
         except (FileNotFoundError, json.JSONDecodeError):
             return None
     already = (dedup_get() == week_key) or (_file_week() == week_key)
+    if already and not DRY:
+        print(f"сводка за неделю {week_key} уже отправлена — пропуск", flush=True)
+        return
 
     def _send_and_save(msg):
         if DRY:
@@ -389,8 +401,12 @@ def main():
         _send_and_save(payload)
         return
     if status == "WAIT":
-        print("снимок ЭТОЙ недели ещё не готов (жду Ozon/WB-снимок) — НЕ шлю и НЕ дедуплю, поймает след. прогон", flush=True)
-        return
+        # В понедельник и утром вторника (до 12:00 МСК) ждём свежий снимок Ozon для объединённого отчёта;
+        # если ко вторнику после 12:00 снимка всё ещё нет — не теряем неделю, шлём WB-сводку из архива.
+        if now_msk.weekday() == 0 or (now_msk.weekday() == 1 and now_msk.hour < 12):
+            print("снимок ЭТОЙ недели ещё не готов (жду Ozon/WB-снимок) — НЕ шлю и НЕ дедуплю, поймает след. прогон", flush=True)
+            return
+        print("снимок Ozon не пришёл ко вторнику 12:00 МСК — досылаю WB-сводку из архива, чтобы не потерять неделю", flush=True)
 
     # ЗАПАС (первый понедельник — нет снимка прошлой недели): старый отчёт из архива (только WB, недосчёт)
     lo, hi = mon_this - timedelta(days=7), mon_this - timedelta(days=1)
