@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import html
 import os
 import re
 import json
@@ -36,8 +37,55 @@ PREVIEW = os.environ.get("POSTS_PREVIEW") == "1"
 MSK = timezone(timedelta(hours=3))
 PACE_SEC = float(os.environ.get("POSTS_PACE_SEC", "4.5"))  # раздаём запросы к Gemini под минутный лимит free-тарифа
 NOTHING_MSG = "Прогнал все каналы, за вчера ничего полезного🫡"
+DEDUP_SHEET = "1Gz0zU-fT34Tr3LG-WSMZFVy5sgAFgjyC880_79S3Wms"
+DEDUP_TAB = "posts_digest_state"
 
 _ORDER = ["правила", "связка", "фишка", "кейс", "данные", "инструмент", "ресурс"]
+
+
+def _in_day_window(now_msk: datetime) -> bool:
+    """Дайджест шлём строго днём (08:30–20:00 МСК), ночью не отправляем."""
+    hm = now_msk.hour * 60 + now_msk.minute
+    return (8 * 60 + 30) <= hm < (20 * 60)
+
+
+def _dedup_ws():
+    sa_raw = (os.environ.get("GSHEETS_SA_JSON") or "").strip()
+    if not sa_raw.startswith("{"):
+        return None
+    import gspread
+    from google.oauth2.service_account import Credentials
+    gc = gspread.authorize(Credentials.from_service_account_info(
+        json.loads(sa_raw), scopes=["https://www.googleapis.com/auth/spreadsheets"]))
+    sh = gc.open_by_key(DEDUP_SHEET)
+    try:
+        return sh.worksheet(DEDUP_TAB)
+    except Exception:
+        return sh.add_worksheet(title=DEDUP_TAB, rows=5, cols=2)
+
+
+def _sheet_dedup_get() -> str | None:
+    """Атомарная проверка даты отправки дайджеста в Sheets (не зависит от git push)."""
+    try:
+        ws = _dedup_ws()
+        if ws is None:
+            return None
+        return (ws.acell("A1").value or "").strip() or None
+    except Exception as e:
+        print(f"[WARN] чтение Sheets-дедупа дайджеста: {str(e)[:120]}", flush=True)
+        return None
+
+
+def _sheet_dedup_set(day_iso: str) -> bool:
+    try:
+        ws = _dedup_ws()
+        if ws is None:
+            return False
+        ws.update_acell("A1", day_iso)
+        return True
+    except Exception as e:
+        print(f"[WARN] запись Sheets-дедупа дайджеста: {str(e)[:120]}", flush=True)
+        return False
 
 
 def _load() -> dict:
@@ -141,7 +189,8 @@ def build_digest(entries: list[dict]) -> list[str]:
              f"{arg}\n"
              f"🎯 Нам: {_esc(r.get('apply',''))}")
         if p.links and r.get("category") in ("ресурс", "инструмент"):
-            b += "\n🔗 " + _esc(" | ".join(p.links[:5]))
+            clean_links = [html.unescape(html.unescape(u)) for u in p.links[:5]]
+            b += "\n🔗 " + _esc(" | ".join(clean_links))
         return f"<blockquote expandable>{b}</blockquote>"
 
     chunks: list[str] = []
@@ -159,7 +208,8 @@ def build_digest(entries: list[dict]) -> list[str]:
 
 
 def _esc(s: str) -> str:
-    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    clean = re.sub(r"[\u0591-\u05c7\u0610-\u065f]", "", s or "")
+    return clean.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _fail_cause(err: str) -> str:
@@ -170,15 +220,24 @@ def _fail_cause(err: str) -> str:
 
 
 def run_once() -> None:
+    now_msk = datetime.now(MSK)
+    today_iso = now_msk.date().isoformat()
+    if not PREVIEW and not _in_day_window(now_msk):
+        print(
+            f"[INFO] ночное время ({now_msk.strftime('%Y-%m-%d %H:%M МСК')}) — "
+            "дайджест ночью не отправляем, отложено до утреннего окна 09:30 МСК",
+            flush=True,
+        )
+        return
+
     state = _load()
     orig = dict(state)  # снимок ДО мутации — при сбое мозга не теряем посты
     first_run = not state
 
-    # 🔴 ДЕДУП ДО СБОРА (критично для бюджета Scrapfly): если дайджест за сегодня
-    # уже отправлен — выходим НЕ качая каналы. Иначе резервные кроны (10:00/10:30)
-    # жгли бы кредиты ×3 в день впустую (сбор идёт раньше, чем проверка «уже слал»).
-    if not PREVIEW and state.get("_digest_date") == datetime.now(MSK).date().isoformat():
-        print("[INFO] дайджест за сегодня уже отправлен — выхожу ДО сбора каналов, "
+    # 🔴 АТОМАРНЫЙ ДЕДУП ДО СБОРА (Sheets + файл): если дайджест за сегодня уже отправлен
+    # (даже если git push сорвался!) — выходим ДО сбора каналов, дублей и лишних трат Scrapfly/Gemini не будет.
+    if not PREVIEW and (state.get("_digest_date") == today_iso or _sheet_dedup_get() == today_iso):
+        print("[INFO] дайджест за сегодня уже отправлен (state/Sheets) — выхожу ДО сбора каналов, "
               "кредиты Scrapfly не трогаю", flush=True)
         return
 
@@ -275,12 +334,17 @@ def run_once() -> None:
             for c in chunks:
                 print(c)
         else:
-            for c in chunks:
-                notify.send(c)
-            state["_digest_date"] = today_iso  # отметка: дайджест за сегодня отправлен
-            print(f"[ALERT] дайджест отправлен в группу ({len(entries)} пунктов, {len(chunks)} сообщ.)", flush=True)
+            if _sheet_dedup_get() == today_iso:
+                print("[INFO] дайджест за сегодня уже отправлен (повторная сверка Sheets) — пропуск дубля", flush=True)
+                state["_digest_date"] = today_iso
+            else:
+                for c in chunks:
+                    notify.send(c)
+                _sheet_dedup_set(today_iso)  # атомарный маркер в Sheets сразу после отправки (не зависит от git push)
+                state["_digest_date"] = today_iso  # отметка: дайджест за сегодня отправлен
+                print(f"[ALERT] дайджест отправлен в группу ({len(entries)} пунктов, {len(chunks)} сообщ.)", flush=True)
     else:
-        already_today = state.get("_digest_date") == today_iso
+        already_today = (state.get("_digest_date") == today_iso) or (_sheet_dedup_get() == today_iso)
         if PREVIEW:
             print("[PREVIEW] пусто — в группу ушло бы: " + NOTHING_MSG, flush=True)
         elif already_today:
@@ -292,6 +356,8 @@ def run_once() -> None:
             print("[INFO] 0 постов к разбору — в канал НЕ шлём (нечего было прогонять)", flush=True)
         else:
             notify.send(NOTHING_MSG)
+            _sheet_dedup_set(today_iso)
+            state["_digest_date"] = today_iso
             print("[INFO] мозг отработал, ничего не прошло порог — статус-сообщение в группу", flush=True)
 
     if PREVIEW:
