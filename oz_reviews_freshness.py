@@ -115,15 +115,21 @@ def main():
     else:
         print("архив пуст", flush=True)
 
-    # 1) САМОВОССТАНОВЛЕНИЕ: каждый день перезапускаем сбор на af-bot (дедуп по id делает это безопасным).
+    # 1) САМОВОССТАНОВЛЕНИЕ: раз в день перезапускаем сбор на af-bot (дедуп 1×/сутки + по id отзывов).
     triggered = False
-    if not DRY:
+    today_iso = today.isoformat()
+    if DRY:
+        print("DRY=1 — перезапуск не шлю", flush=True)
+    elif st.get("last_triggered_date") == today_iso:
+        print(f"сбор на af-bot сегодня ({today_iso}) уже запускался — повтор не шлю", flush=True)
+    else:
         try:
             triggered = trigger_scrape(_svc(write=True))
+            if triggered:
+                st["last_triggered_date"] = today_iso
+                save_state(st)
         except Exception as e:
             print("триггер не удался:", str(e)[:120], flush=True)
-    else:
-        print("DRY=1 — перезапуск не шлю", flush=True)
 
     # 2) ТРЕВОГА только если застой ≥ALERT_DAYS (различаем «ПК упал» и «ПК жив, но скрипт/отзывы стоят»).
     if age is not None and age >= ALERT_DAYS:
