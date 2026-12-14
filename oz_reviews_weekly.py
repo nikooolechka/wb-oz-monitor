@@ -13,6 +13,12 @@ from googleapiclient.discovery import build
 SHEET = "1Gz0zU-fT34Tr3LG-WSMZFVy5sgAFgjyC880_79S3Wms"
 OZ_TAB = "reviews_ozon"
 DRY = os.environ.get("DRY") == "1"
+MSK = timezone(timedelta(hours=3))
+
+
+def _in_send_window(now_msk):
+    """Сводку отзывов Ozon шлём строго по понедельникам днём (09:00–20:00 МСК)."""
+    return now_msk.weekday() == 0 and 9 <= now_msk.hour < 20
 
 
 def read_archive():
@@ -33,7 +39,16 @@ def read_archive():
 
 
 def main():
-    today = datetime.now(timezone.utc).date()
+    now_msk = datetime.now(MSK)
+    if not DRY and not _in_send_window(now_msk):
+        print(
+            f"вне окна отправки ({now_msk.strftime('%Y-%m-%d %H:%M МСК, wd=' + str(now_msk.weekday()))}) — "
+            "сводка отзывов Ozon отправляется только по понедельникам 09:00–20:00 МСК, пропуск",
+            flush=True,
+        )
+        return
+
+    today = now_msk.date()
     mon_this = today - timedelta(days=today.weekday())
     lo, hi = mon_this - timedelta(days=7), mon_this - timedelta(days=1)
     los, his = lo.isoformat(), hi.isoformat()
@@ -74,9 +89,16 @@ def main():
     state_path = "data/oz_reviews_weekly_state.json"
     try:
         with open(state_path, encoding="utf-8") as f:
-            already = json.load(f).get("last_sent_week") == week_key
+            file_sent = json.load(f).get("last_sent_week") == week_key
     except (FileNotFoundError, json.JSONDecodeError):
-        already = False
+        file_sent = False
+    sheet_sent = False
+    try:
+        from wb_reviews_weekly import _state_ws
+        sheet_sent = (_state_ws().acell("B1").value or "").strip() == week_key
+    except Exception:
+        pass
+    already = file_sent or sheet_sent
     if DRY:
         print("DRY=1 — в канал НЕ отправлено")
     elif already:
@@ -84,6 +106,11 @@ def main():
     else:
         notify.send(msg)
         print("отправлено в канал")
+        try:
+            from wb_reviews_weekly import _state_ws
+            _state_ws().update_acell("B1", week_key)
+        except Exception:
+            pass
         os.makedirs("data", exist_ok=True)
         with open(state_path, "w", encoding="utf-8") as f:
             json.dump({"last_sent_week": week_key}, f)
