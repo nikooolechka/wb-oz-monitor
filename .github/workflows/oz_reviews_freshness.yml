@@ -1,8 +1,9 @@
-name: Отзывы Ozon — сторож свежести
+# ⚠️ ОТКЛЮЧЕНО НА GITHUB ACTIONS (2026-12-14) — ПЕРЕНЕСЕНО НА VPS n8n!
+# НЕ ВКЛЮЧАТЬ этот workflow на GitHub Actions — иначе будут дубли и лишние перезапуски на AF-BOT!
+# Единственный рабочий источник: VPS 82.148.225.41, /root/asfarm_jobs/runner.py oz_reviews_freshness
+# (n8n 1GSIDqDhNfuQEEvE: «АС Фарм — Сбор и сторож свежести отзывов Ozon (VPS)», ежедневно 12:00 МСК).
+name: Отзывы Ozon — сторож свежести [DISABLED -> VPS n8n]
 on:
-  # ВАЖНО (2026-12-14): GitHub schedule-крон удалён — он дрейфовал на 15–17 ч и запускал
-  # сбор/проверку в 03:36–05:22 МСК ночью. Ежедневный запуск делает n8n-диспетчер
-  # vQkeKacdmWYfulqS строго в 12:00 МСК через workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry: { type: boolean, default: false, description: "1=не слать" }
