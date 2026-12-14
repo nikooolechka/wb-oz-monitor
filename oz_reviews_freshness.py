@@ -24,11 +24,15 @@ ALERT_DAYS = int(os.environ.get("OZ_REV_ALERT_DAYS", "6"))    # авто-пер�
 STATE = "data/oz_reviews_freshness_state.json"
 DRY = os.environ.get("DRY") == "1"
 BUCKET = "https://storage.yandexcloud.net/asfarm-analiz-pc/oz_reviews_scrape.py"
+MSK = timezone(timedelta(hours=3))
 
-# PowerShell одноразового запуска сбора на af-bot (как ручной _revrun): чистим chrome, тянем свежий скрипт, гоним детачем.
+# PowerShell одноразового запуска сбора на af-bot: закрываем ТОЛЬКО Chrome профиля revprofile (НЕ трогаем ozseller и др.),
+# тянем свежий скрипт, запускаем в фоне.
 LAUNCH_PS = (
     '$py="$env:LOCALAPPDATA\\Programs\\Python\\Python312\\python.exe"; $d="$env:USERPROFILE\\asfarm"; '
-    'taskkill /f /im chrome.exe 2>$null | Out-Null; taskkill /f /im chromedriver.exe 2>$null | Out-Null; Start-Sleep 1; '
+    'Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "chrome.exe" -and $_.CommandLine -like "*revprofile*" } '
+    '| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; '
+    'Start-Sleep 1; '
     'Invoke-WebRequest "' + BUCKET + '?t=$(Get-Random)" -OutFile "$d\\oz_reviews_scrape.py"; '
     'Start-Process -FilePath $py -ArgumentList "$d\\oz_reviews_scrape.py" '
     '-RedirectStandardOutput "$d\\oz_reviews_run.log" -RedirectStandardError "$d\\oz_reviews_err.log" -WindowStyle Hidden'
@@ -96,7 +100,11 @@ def save_state(s):
 
 
 def main():
-    today = datetime.now(timezone.utc).date()
+    now_msk = datetime.now(MSK)
+    if not DRY and not (9 <= now_msk.hour < 20):
+        print(f"ночное время ({now_msk.strftime('%Y-%m-%d %H:%M МСК')}) — пропуск до дневного окна 09:00–20:00 МСК", flush=True)
+        return
+    today = now_msk.date()
     rsvc = _svc(write=False)
     last = latest_date(rsvc)
     st = load_state()
