@@ -34,22 +34,22 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "-1004333189794").strip()
 
 # Вилки допустимых цен с картой Ozon (min, max ₽), владелец 2026-10-23.
 # Цена вышла за вилку хоть на 1 ₽ -> алерт в канал (с дедупом по событию).
-RANGES = {  # вилки цены с картой Ozon (min, max ₽), обновлено владелицей 2026-12-08
+RANGES = {  # вилки цены с картой Ozon (min, max ₽), обновлено владелицей 2026-12-14
     "Dental20": (520, 560),
     "Dental_40": (790, 830),
     "Dental_100": (1330, 1390),
-    "Dental50": (770, 810),
+    "Dental50": (810, 850),
     "Dental_100_zemlyanika": (1310, 1370),
     "Dental_100_banan": (1260, 1320),
     "Dental_20_zemlyanika": (520, 560),
     "Dental_40_zemlyanika": (790, 830),
     "Dental_40_natural": (800, 840),
-    "Zub_pasta_det": (230, 380),
-    "Irrigator_500": (570, 610),
-    "Irrigator_1000": (950, 990),
+    "Zub_pasta_det": (460, 500),
+    "Irrigator_500": (670, 710),
+    "Irrigator_1000": (1050, 1110),
     "OptikaSpray_new": (240, 370),
-    "spraydlyapolostyrta": (510, 550),
-    "Oral_cherry": (530, 570),
+    "spraydlyapolostyrta": (530, 570),
+    "Oral_cherry": (550, 590),
     "CrioGel1l": (1110, 1170),
     "CrioGel_5": (3300, 3380),
     "Crio_L25(new)": (3510, 3590),
@@ -57,11 +57,11 @@ RANGES = {  # вилки цены с картой Ozon (min, max ₽), обно�
     "cryolipolysis25": (3310, 3390),
     "Cryolipolysis50": (5410, 5490),
     "makeup_30": (230, 380),
-    "extract_romashka": (740, 780),
-    "extract_pihta": (740, 780),
+    "extract_romashka": (470, 510),
+    "extract_pihta": (470, 510),
     "makeup_50": (950, 990),
-    "irrigator_new_05": (575, 615),
-    "irrigator_new_1": (965, 1005),
+    "irrigator_new_05": (670, 710),
+    "irrigator_new_1": (1050, 1110),
     "Dental_100_natural": (1310, 1370),
 }
 
