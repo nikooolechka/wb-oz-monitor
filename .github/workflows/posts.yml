@@ -1,11 +1,9 @@
 name: Дайджест постов каналов WB/Ozon
 
 on:
-  schedule:
-    - cron: "10 6 * * *"   # 09:10 МСК (доп. время против дропа крона GitHub)
-    - cron: "30 6 * * *"   # 09:30 МСК
-    - cron: "0 7 * * *"    # 10:00 МСК (резерв на дроп крона)
-    - cron: "30 7 * * *"   # 10:30 МСК (резерв)
+  # ВАЖНО (2026-12-14): все 4 GitHub schedule-крона удалены — они дрейфовали на 15–17 ч
+  # в ночь (00:21–02:50 МСК) и при сбое git push давали дубли дайджеста ночью.
+  # Точный запуск делает VPS n8n-диспетчер vQkeKacdmWYfulqS в 09:30 и 10:00 МСК (workflow_dispatch).
   workflow_dispatch:
     inputs:
       preview:
@@ -16,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: monitor
+  group: posts-digest
   cancel-in-progress: false
 
 jobs:
@@ -36,6 +34,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GSHEETS_SA_JSON: ${{ secrets.GSHEETS_SA_JSON }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GEMINI_KEY_DIGEST: ${{ secrets.GEMINI_KEY_DIGEST }}
@@ -54,8 +53,12 @@ jobs:
           git add data/ || true
           if git diff --cached --quiet; then
             echo "нет изменений"
-          else
-            git commit -m "posts state update [skip ci]"
-            git pull --rebase --autostash || true
-            git push
+            exit 0
           fi
+          git commit -m "posts state update [skip ci]"
+          for i in 1 2 3 4 5; do
+            if git push; then exit 0; fi
+            git pull --rebase --autostash origin main || true
+            sleep 5
+          done
+          exit 1
