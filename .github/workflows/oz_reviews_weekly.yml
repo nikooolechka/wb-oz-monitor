@@ -1,8 +1,9 @@
-name: Отзывы Ozon — еженедельная сводка
+# ⚠️ ОТКЛЮЧЕНО НА GITHUB ACTIONS (2026-12-14) — ПЕРЕНЕСЕНО НА VPS n8n!
+# НЕ ВКЛЮЧАТЬ этот workflow на GitHub Actions — иначе будут дубли!
+# Единственный рабочий источник: VPS 82.148.225.41, /root/asfarm_jobs/runner.py oz_reviews_weekly
+# (n8n sF1p9LC5ItAu5mgi: «АС Фарм — Еженедельная сводка отзывов Ozon (VPS)», пн 15:00/17:00 + утренний досыл вт–пт 09:10 МСК).
+name: Отзывы Ozon — еженедельная сводка [DISABLED -> VPS n8n]
 on:
-  # ВАЖНО (2026-12-14): GitHub schedule-крон удалён — он дрейфовал на 10–13 ч и слал сводку
-  # во вторник в 04:11 МСК ночью. Точный запуск делает n8n-диспетчер vQkeKacdmWYfulqS
-  # строго по понедельникам в 15:00 МСК через workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry: { type: boolean, default: false, description: "1=не слать в канал" }
