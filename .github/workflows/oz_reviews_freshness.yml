@@ -1,7 +1,8 @@
 name: Отзывы Ozon — сторож свежести
 on:
-  schedule:
-    - cron: "0 9 * * *"
+  # ВАЖНО (2026-12-14): GitHub schedule-крон удалён — он дрейфовал на 15–17 ч и запускал
+  # сбор/проверку в 03:36–05:22 МСК ночью. Ежедневный запуск делает n8n-диспетчер
+  # vQkeKacdmWYfulqS строго в 12:00 МСК через workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry: { type: boolean, default: false, description: "1=не слать" }
